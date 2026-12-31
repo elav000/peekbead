@@ -1,6 +1,8 @@
 use std::{
+    collections::VecDeque,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -18,7 +20,7 @@ use uuid::Uuid;
 use crate::{
     ApiError, App,
     art_cache::{ArtCache, MAX_BYTES},
-    jellyfin::Connection,
+    jellyfin::{ArtworkError, Connection},
     playback::Play,
     settings,
 };
@@ -39,15 +41,23 @@ impl ArtPreferences {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct Access {
     generation: String,
     available: bool,
 }
 
+struct Observation {
+    generation: String,
+    connection: Arc<Connection>,
+    play: Option<Play>,
+    observed: u64,
+}
+
 pub struct ArtMode {
     prefs: ArtPreferences,
     access: Access,
+    queue: VecDeque<Observation>,
 }
 
 impl ArtMode {
@@ -59,7 +69,32 @@ impl ArtMode {
                 max_age_days: 90,
             });
         let (access, archive) = Archive::open(directory, connection, demo, prefs.max_age_days);
-        (Self { prefs, access }, archive)
+        (
+            Self {
+                prefs,
+                access,
+                queue: VecDeque::new(),
+            },
+            archive,
+        )
+    }
+
+    // Capture under the model lock at each selection or poll. Snapshot wakeups can coalesce
+    // while a download is pending; only discard the oldest observation on sustained overload.
+    pub fn observe(&mut self, connection: Arc<Connection>, play: Option<Play>) {
+        const MAX_PENDING: usize = 32;
+        if !self.access.available || self.queue.back().is_some_and(|last| last.play == play) {
+            return;
+        }
+        if self.queue.len() == MAX_PENDING {
+            self.queue.pop_front();
+        }
+        self.queue.push_back(Observation {
+            generation: self.access.generation.clone(),
+            connection,
+            play,
+            observed: now(),
+        });
     }
 
     pub fn snapshot(&self) -> Value {
@@ -78,6 +113,7 @@ impl ArtMode {
         if self.access.available == available {
             return None;
         }
+        self.queue.clear();
         self.access.available = available;
         Some(self.access.clone())
     }
@@ -151,7 +187,7 @@ impl Archive {
         }
     }
 
-    fn pending(&mut self, play: Option<Play>, days: u32) -> Option<(Play, u64)> {
+    fn pending(&mut self, play: Option<Play>, observed: u64, days: u32) -> Option<(Play, u64)> {
         let path = self.root.join("last-play.json");
         let Some(play) = play else {
             if self.last.take().is_some() {
@@ -166,7 +202,7 @@ impl Archive {
         {
             let last = LastPlay {
                 identity: play.identity.clone(),
-                played: now(),
+                played: observed,
             };
             let _ = settings::save(&path, &last);
             self.last = Some(last);
@@ -191,7 +227,7 @@ fn expired(played: u64, days: u32) -> bool {
 pub async fn persist_access(app: App, access: Access) {
     let _ = spawn_blocking(move || {
         let archive = app.archive.lock().expect("archive lock");
-        if app.model().art_mode.access.generation == access.generation {
+        if app.model().art_mode.access == access {
             let path = archive.root.join("access.json");
             if settings::save(&path, &access).is_err() && !access.available {
                 let _ = fs::remove_file(path);
@@ -271,14 +307,15 @@ pub async fn cover(State(app): State<App>, RoutePath(id): RoutePath<String>) -> 
     }
 }
 
-async fn save_play(
-    app: &App,
-    generation: &str,
-    connection: &Connection,
-    play: Option<Play>,
-) -> bool {
-    let pending = with_archive(app, generation, move |archive, days| {
-        archive.pending(play, days)
+async fn save_play(app: &App, observation: Observation) -> bool {
+    let Observation {
+        generation,
+        connection,
+        play,
+        observed,
+    } = observation;
+    let pending = with_archive(app, &generation, move |archive, days| {
+        archive.pending(play, observed, days)
     })
     .await;
     let Some(pending) = pending else {
@@ -287,10 +324,25 @@ async fn save_play(
     let Some((play, played)) = pending else {
         return true;
     };
-    let Some((bytes, _)) = connection.artwork(&app.client, &play.artwork).await else {
-        return false;
+    let bytes = match connection.artwork(&app.client, &play.artwork).await {
+        Ok((bytes, _)) => bytes,
+        Err(ArtworkError::Unavailable) => return false,
+        Err(ArtworkError::Unauthenticated) => {
+            let access = {
+                let mut model = app.model();
+                if model.art_mode.access.generation != generation {
+                    return false;
+                }
+                model.art_mode.authorize("unauthenticated")
+            };
+            if let Some(access) = access {
+                persist_access(app.clone(), access).await;
+                app.publish();
+            }
+            return false;
+        }
     };
-    with_archive(app, generation, move |archive, days| {
+    with_archive(app, &generation, move |archive, days| {
         expired(played, days)
             || archive.cache.as_mut().is_some_and(|cache| {
                 cache
@@ -309,21 +361,14 @@ pub async fn collect(app: App) {
     let mut saved = None;
     loop {
         updates.borrow_and_update();
-        let selected = {
-            let model = app.model();
-            let access = &model.art_mode.access;
-            model
-                .jellyfin
-                .art_selection()
-                .filter(|_| access.available)
-                .map(|(connection, play)| (connection, (access.generation.clone(), play)))
-        };
-        if let Some((connection, key)) = selected
-            && saved.as_ref() != Some(&key)
-        {
-            saved = save_play(&app, &key.0, &connection, key.1.clone())
-                .await
-                .then_some(key);
+        let next = app.model().art_mode.queue.pop_front();
+        if let Some(observation) = next {
+            let key = (observation.generation.clone(), observation.play.clone());
+            if saved.as_ref() != Some(&key) {
+                saved = save_play(&app, observation).await.then_some(key);
+            }
+            // Drain any backlog without starving hourly pruning.
+            updates.mark_changed();
         }
         tokio::select! {
             _ = updates.changed() => {},

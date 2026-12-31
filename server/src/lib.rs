@@ -157,6 +157,12 @@ impl Model {
         )
     }
 
+    fn observe_art(&mut self) {
+        if let Some((connection, play)) = self.jellyfin.art_selection() {
+            self.art_mode.observe(connection, play);
+        }
+    }
+
     fn message(&self) -> Message {
         let mut value = self.jellyfin.snapshot();
         value["demo"] = json!(self.demo);
@@ -395,7 +401,11 @@ async fn run_command(app: &App, command: &str, payload: &Value) -> ApiResult {
         "weather-search" => return glance::search(&app.client, payload).await,
         "art-mode" => art_mode::change(app.clone(), payload.clone()).await?,
         "setup" => jellyfin_screen::setup(app, payload)?,
-        "selection" => app.model().jellyfin.select(payload)?,
+        "selection" => {
+            let mut model = app.model();
+            model.jellyfin.select(payload)?;
+            model.observe_art();
+        }
         "jellyfin-updates" => {
             let mut model = app.model();
             if model.jellyfin.change_updates(&app.directory, payload)? {

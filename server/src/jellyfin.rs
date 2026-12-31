@@ -17,6 +17,11 @@ const PERMISSIONS_ERROR: &str =
     "Could not verify the account’s permissions with Jellyfin. Try a new code.";
 const MAX_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
 
+pub enum ArtworkError {
+    Unauthenticated,
+    Unavailable,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Connection {
     pub url: String,
@@ -43,10 +48,17 @@ impl Connection {
     }
 
     pub fn cache_scope(&self) -> String {
-        let identity = (&self.url, &self.user_id, &self.device_id, &self.token);
+        let identity = (
+            &self.url,
+            &self.user_id,
+            &self.device_id,
+            &self.token,
+            self.shared_sessions,
+            self.shared_sessions && self.is_admin,
+        );
         format!(
             "{:x}",
-            Sha256::digest(serde_json::to_vec(&identity).expect("string tuple"))
+            Sha256::digest(serde_json::to_vec(&identity).expect("connection identity"))
         )
     }
 
@@ -126,7 +138,11 @@ impl Connection {
         }
     }
 
-    pub async fn artwork(&self, client: &Client, refs: &Artwork) -> Option<(Vec<u8>, String)> {
+    pub async fn artwork(
+        &self,
+        client: &Client,
+        refs: &Artwork,
+    ) -> Result<(Vec<u8>, String), ArtworkError> {
         for (id, tag) in refs {
             let mut request = self
                 .request(
@@ -142,6 +158,10 @@ impl Connection {
             let Ok(mut response) = request.send().await else {
                 continue;
             };
+            // A 403 can be specific to this item. A 401 rejects the credentials themselves.
+            if response.status() == StatusCode::UNAUTHORIZED {
+                return Err(ArtworkError::Unauthenticated);
+            }
             let media = response
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
@@ -168,12 +188,12 @@ impl Connection {
                     Ok(Some(chunk)) if data.len() + chunk.len() <= MAX_ARTWORK_BYTES => {
                         data.extend_from_slice(&chunk)
                     }
-                    Ok(None) if !data.is_empty() => return Some((data, media)),
+                    Ok(None) if !data.is_empty() => return Ok((data, media)),
                     _ => break,
                 }
             }
         }
-        None
+        Err(ArtworkError::Unavailable)
     }
 
     pub async fn album_year(&self, client: &Client, id: &str) -> Option<u64> {

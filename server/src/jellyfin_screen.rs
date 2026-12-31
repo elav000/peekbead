@@ -91,6 +91,19 @@ impl Jellyfin {
         (devices, pin_path)
     }
 
+    // Reset must either cancel before this point or report that commit already began.
+    fn begin_commit(&mut self, task: tokio::task::Id) -> bool {
+        if self
+            .setup_task
+            .as_ref()
+            .is_none_or(|handle| handle.id() != task)
+        {
+            return false;
+        }
+        self.setup = json!({"state": "committing"});
+        true
+    }
+
     fn update_demo(&mut self, elapsed: f64) {
         let mut sessions: Value =
             serde_json::from_str(include_str!("demo-sessions.json")).expect("valid bundled demo");
@@ -254,7 +267,7 @@ pub async fn artwork(app: &App, key: &str) -> Option<(Vec<u8>, String)> {
         (model.jellyfin.active()?.clone(), refs.clone())
     };
     let result = tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(8), connection.artwork(&app.client, &refs)) => result.ok().flatten(),
+        result = tokio::time::timeout(Duration::from_secs(8), connection.artwork(&app.client, &refs)) => result.ok().and_then(Result::ok),
         _ = lifecycle.changed() => None,
     };
     let model = app.model();
@@ -346,6 +359,12 @@ pub fn setup(app: &App, payload: &Value) -> Result<(), ApiError> {
             );
         }
         "reset" => {
+            if jellyfin.setup["state"] == "committing" {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "The Jellyfin connection is being saved.",
+                ));
+            }
             if let Some(task) = jellyfin.setup_task.take() {
                 task.abort();
             }
@@ -357,14 +376,8 @@ pub fn setup(app: &App, payload: &Value) -> Result<(), ApiError> {
 }
 
 fn finish_setup(app: &App, task: tokio::task::Id, result: Result<Connection, &'static str>) {
-    let current = |jellyfin: &Jellyfin| {
-        jellyfin
-            .setup_task
-            .as_ref()
-            .is_some_and(|handle| handle.id() == task)
-    };
     let mut archive = app.archive.lock().expect("archive lock");
-    if !current(&app.model().jellyfin) {
+    if !app.model().jellyfin.begin_commit(task) {
         return;
     }
     // Commit the connection and prepare its cache without holding the display lock during I/O.
@@ -391,9 +404,7 @@ fn finish_setup(app: &App, task: tokio::task::Id, result: Result<Connection, &'s
         }
         Err(message) => json!({"state": "error", "message": message}),
     };
-    if current(&model.jellyfin) {
-        model.jellyfin.setup = state;
-    }
+    model.jellyfin.setup = state;
     app.publish();
 }
 
@@ -425,10 +436,12 @@ pub async fn poll(app: App, demo: bool) {
                     continue;
                 }
                 model.jellyfin.status = result.0;
+                let access = model.art_mode.authorize(result.0);
                 if result.0 == "ready" {
                     model.jellyfin.devices.update(&result.1);
+                    model.observe_art();
                 }
-                model.art_mode.authorize(result.0)
+                access
             };
             if let Some(access) = access {
                 art_mode::persist_access(app.clone(), access).await;
@@ -492,5 +505,31 @@ pub async fn poll_album(app: App) {
             cache.push((id, year));
         }
         app.publish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn art_mode_reset_cannot_cancel_a_connection_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = crate::Display::new(temp.path().to_owned(), false).unwrap();
+        let canceled = tokio::spawn(std::future::pending::<()>());
+        app.model().jellyfin.setup_task = Some(canceled.abort_handle());
+        assert!(setup(&app, &json!({"action":"reset"})).is_ok());
+        assert!(!app.model().jellyfin.begin_commit(canceled.id()));
+        assert!(canceled.await.unwrap_err().is_cancelled());
+
+        let task = tokio::spawn(std::future::pending::<()>());
+        app.model().jellyfin.setup_task = Some(task.abort_handle());
+        assert!(app.model().jellyfin.begin_commit(task.id()));
+        assert!(matches!(
+            setup(&app, &json!({"action":"reset"})),
+            Err(ApiError(StatusCode::CONFLICT, _))
+        ));
+        assert!(app.model().jellyfin.setup_task.is_some());
+        task.abort();
     }
 }
