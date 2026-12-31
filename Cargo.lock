@@ -3536,6 +3536,7 @@ name = "peekbead-slint"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "fastrand",
  "futures-util",
  "i-slint-backend-testing",
  "image",

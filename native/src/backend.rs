@@ -24,6 +24,7 @@ pub struct Snapshot {
     pub theme: String,
     pub themes: Vec<(String, String)>,
     pub cover_style: CoverStyle,
+    pub art_mode: crate::art_mode::Settings,
     pub title_scroll: TitleScroll,
     pub playback_layout: String,
     pub glance: Glance,
@@ -151,6 +152,7 @@ pub enum Update {
     Snapshot(Box<Snapshot>, Instant),
     Artwork(String, RgbaImage),
     CommandFinished(Command, Result<Value, String>),
+    Art(u64, Result<ArtReply, ArtError>),
     Offline,
 }
 
@@ -164,6 +166,7 @@ pub async fn run(
     updates: Sender<Update>,
     mut commands: mpsc::Receiver<Command>,
     mut viewing: watch::Receiver<Option<&'static str>>,
+    mut art: watch::Receiver<Option<ArtJob>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let origin = format!("http://127.0.0.1:{port}");
     let ws_url = format!("ws://127.0.0.1:{port}/ws");
@@ -181,10 +184,25 @@ pub async fn run(
             let mut showing = *viewing.borrow_and_update();
             if socket.send(view_message(showing)).await.is_ok() {
                 let mut last_artwork = None::<(String, Instant, bool)>;
+                let mut art_tasks = tokio::task::JoinSet::new();
                 let mut requests = tokio::task::JoinSet::new();
                 let mut artwork_task = tokio::task::JoinSet::<(String, Option<RgbaImage>)>::new();
                 loop {
                     tokio::select! {
+                        changed = art.changed() => {
+                            if changed.is_err() { return Ok(()) }
+                            art_tasks.abort_all();
+                            if let Some(job) = art.borrow_and_update().clone() {
+                                let client = client.clone();
+                                let origin = origin.clone();
+                                art_tasks.spawn(async move {
+                                    Update::Art(job.serial, fetch_art(&client, &origin, job).await)
+                                });
+                            }
+                        }
+                        Some(Ok(update)) = art_tasks.join_next(), if !art_tasks.is_empty() => {
+                            if updates.send(update).is_err() { return Ok(()) }
+                        }
                         changed = viewing.changed() => {
                             if changed.is_err() { return Ok(()) }
                             showing = *viewing.borrow_and_update();
@@ -292,6 +310,180 @@ async fn send_command(
         .to_owned())
 }
 
+#[derive(Clone)]
+pub enum ArtRequest {
+    Manifest,
+    Thumbnails(Vec<String>),
+    Search(String),
+    Pin(String),
+    Slide { id: String, preload: bool },
+}
+
+#[derive(Clone)]
+pub struct ArtJob {
+    pub serial: u64,
+    pub generation: String,
+    pub request: ArtRequest,
+}
+
+#[derive(Deserialize)]
+pub struct Album {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+}
+
+pub enum ArtReply {
+    Manifest(Vec<String>),
+    Thumbnails(Vec<Option<RgbaImage>>),
+    Albums(Vec<Album>),
+    Pinned(String),
+    Slide {
+        id: String,
+        preload: bool,
+        pixels: Option<crate::cover::Slide>,
+    },
+}
+
+pub enum ArtError {
+    Denied,
+    Failed(String),
+}
+
+impl From<reqwest::Error> for ArtError {
+    fn from(_: reqwest::Error) -> Self {
+        Self::Failed("Could not load album covers. Try again.".into())
+    }
+}
+
+fn cover_request(
+    client: &reqwest::Client,
+    origin: &str,
+    generation: &str,
+    id: Option<&str>,
+    thumbnail: bool,
+) -> reqwest::RequestBuilder {
+    let mut url = reqwest::Url::parse(origin).expect("local service origin");
+    {
+        let mut path = url.path_segments_mut().expect("local HTTP URL");
+        path.extend(["api", "art-mode", "covers"]);
+        if let Some(id) = id {
+            path.push(id);
+        }
+        if thumbnail {
+            path.push("thumbnail");
+        }
+    }
+    client.get(url).query(&[("generation", generation)])
+}
+
+async fn art_response(request: reqwest::RequestBuilder) -> Result<reqwest::Response, ArtError> {
+    let response = request.send().await?;
+    if response.status() == reqwest::StatusCode::FORBIDDEN {
+        return Err(ArtError::Denied);
+    }
+    Ok(response)
+}
+
+async fn fetch_art(
+    client: &reqwest::Client,
+    origin: &str,
+    job: ArtJob,
+) -> Result<ArtReply, ArtError> {
+    let generation = &job.generation;
+    let read = |id: Option<&str>, thumb| cover_request(client, origin, generation, id, thumb);
+    match job.request {
+        ArtRequest::Manifest => {
+            let response = art_response(read(None, false)).await?.error_for_status()?;
+            Ok(ArtReply::Manifest(response.json().await?))
+        }
+        ArtRequest::Thumbnails(ids) => {
+            use futures_util::{TryStreamExt, stream};
+            let page = stream::iter(ids)
+                .map(|id| async move {
+                    let response = art_response(read(Some(&id), true)).await?;
+                    if !response.status().is_success() {
+                        return Ok(None);
+                    }
+                    let bytes = response.bytes().await?;
+                    Ok::<_, ArtError>(
+                        tokio::task::spawn_blocking(move || {
+                            Some(image::load_from_memory(&bytes).ok()?.into_rgba8())
+                        })
+                        .await
+                        .ok()
+                        .flatten(),
+                    )
+                })
+                .buffered(3)
+                .try_collect()
+                .await?;
+            Ok(ArtReply::Thumbnails(page))
+        }
+        ArtRequest::Slide { id, preload } => {
+            let response = art_response(read(Some(&id), false)).await?;
+            let pixels = if response.status() == reqwest::StatusCode::NOT_FOUND {
+                None
+            } else {
+                let bytes = response.error_for_status()?.bytes().await?;
+                tokio::task::spawn_blocking(move || crate::cover::Slide::decode(&bytes))
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            Ok(ArtReply::Slide {
+                id,
+                preload,
+                pixels,
+            })
+        }
+        ArtRequest::Search(query) => {
+            #[derive(Deserialize)]
+            struct Search {
+                albums: Vec<Album>,
+            }
+            let body = json!({"query": query, "generation": generation});
+            let result: Search = art_post(client, origin, "art-search", body).await?;
+            Ok(ArtReply::Albums(result.albums))
+        }
+        ArtRequest::Pin(id) => {
+            #[derive(Deserialize)]
+            struct Pin {
+                id: String,
+            }
+            let body = json!({"id": id, "generation": generation});
+            let result: Pin = art_post(client, origin, "art-pin", body).await?;
+            Ok(ArtReply::Pinned(result.id))
+        }
+    }
+}
+
+async fn art_post<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    origin: &str,
+    endpoint: &str,
+    payload: Value,
+) -> Result<T, ArtError> {
+    let response = art_response(
+        client
+            .post(format!("{origin}/api/{endpoint}"))
+            .header("Origin", origin)
+            .timeout(Duration::from_secs(20))
+            .json(&payload),
+    )
+    .await?;
+    if response.status().is_success() {
+        return Ok(response.json().await?);
+    }
+    let value = response.json::<Value>().await?;
+    Err(ArtError::Failed(
+        value["error"]
+            .as_str()
+            .unwrap_or("Could not load the album.")
+            .into(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,8 +556,11 @@ mod tests {
         let (updates, received) = sync::channel();
         let (commands, pending) = mpsc::channel(1);
         let (view, visibility) = watch::channel(Some("jellyfin"));
+        let (_art, jobs) = watch::channel(None);
         let client =
-            tokio::spawn(async move { run(port, updates, pending, visibility).await.unwrap() });
+            tokio::spawn(
+                async move { run(port, updates, pending, visibility, jobs).await.unwrap() },
+            );
         let next = || async {
             loop {
                 if let Ok(update) = received.try_recv() {
@@ -386,5 +581,28 @@ mod tests {
             server.await.unwrap();
         }).await.unwrap();
         client.abort();
+    }
+}
+
+#[cfg(test)]
+mod art_mode_native {
+    use super::*;
+
+    #[test]
+    fn every_read_escapes_the_expected_generation() {
+        let client = reqwest::Client::new();
+        for (id, thumb, path) in [
+            (None, false, ""),
+            (Some("x/y"), false, "/x%2Fy"),
+            (Some("x/y"), true, "/x%2Fy/thumbnail"),
+        ] {
+            let read = cover_request(&client, "http://localhost", "a +/&", id, thumb)
+                .build()
+                .unwrap();
+            assert_eq!(
+                read.url().as_str(),
+                format!("http://localhost/api/art-mode/covers{path}?generation=a+%2B%2F%26")
+            );
+        }
     }
 }

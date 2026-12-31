@@ -1,0 +1,121 @@
+import { CheckBox, LineEdit, Slider } from "std-widgets.slint";
+import { Art } from "art-mode.slint";
+import { Action, Label, Note } from "widgets.slint";
+import { Colors } from "colors.slint";
+
+component NumberSetting inherits HorizontalLayout {
+    in-out property <int> value;
+    in property <int> minimum;
+    in property <int> maximum;
+    spacing: 8px;
+    Action { label: "−"; width: 48px; enabled: root.value > root.minimum; activated => { root.value -= 1; } }
+    Slider {
+        minimum: root.minimum; maximum: root.maximum; step: 1;
+        value: root.value;
+        changed(v) => { root.value = round(v); }
+    }
+    Action { label: "+"; width: 48px; enabled: root.value < root.maximum; activated => { root.value += 1; } }
+}
+
+export component ArtSettings inherits VerticalLayout {
+    in property <bool> enabled;
+    callback save(string, string, string);
+    spacing: 8px;
+    auto := CheckBox { text: "Start after 5 minutes idle or paused"; checked: Art.automatic; min-height: 44px; }
+    Label { text: "Change cover every " + interval.value + " seconds · 5–3600"; }
+    interval := NumberSetting { value: Art.interval; minimum: 5; maximum: 3600; }
+    Label { text: "Keep covers for " + age.value + " days after last play · 1–365"; }
+    age := NumberSetting { value: Art.days; minimum: 1; maximum: 365; }
+    Action { label: "Save"; primary: true; enabled: root.enabled; activated => {
+        root.save(auto.checked ? "true" : "false", interval.value + "", age.value + "");
+    } }
+}
+
+component KeyRow inherits HorizontalLayout {
+    in property <[string]> letters;
+    callback type(string);
+    spacing: 5px;
+    for letter in root.letters: Action {
+        label: letter;
+        horizontal-stretch: 1;
+        activated => { root.type(letter); }
+    }
+}
+
+component Search inherits VerticalLayout {
+    callback cancel();
+    spacing: 6px;
+    init => { input.focus(); }
+    function type-letter(letter: string) {
+        input.focus();
+        if letter == "Clear" { Art.query = ""; }
+        else { Art.type-key(letter == "Space" ? " " : letter == "Backspace" ? Key.Backspace : letter); }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        input := LineEdit {
+            placeholder-text: "Album title";
+            text <=> Art.query;
+            min-height: 44px;
+            horizontal-stretch: 1;
+            accepted => { Art.request("search", Art.query); }
+        }
+        Action { label: "Search"; primary: true; enabled: Art.query != ""; activated => { Art.request("search", Art.query); } }
+        Action { label: "Cancel"; activated => { root.cancel(); } }
+    }
+    KeyRow { letters: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]; type(k) => { root.type-letter(k); } }
+    KeyRow { letters: ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"]; type(k) => { root.type-letter(k); } }
+    KeyRow { letters: ["a", "s", "d", "f", "g", "h", "j", "k", "l", "'"]; type(k) => { root.type-letter(k); } }
+    KeyRow { letters: ["z", "x", "c", "v", "b", "n", "m", ".", ",", "-"]; type(k) => { root.type-letter(k); } }
+    KeyRow { letters: ["Clear", "Space", "&", "!", "?", "Backspace"]; type(k) => { root.type-letter(k); } }
+}
+
+export component ArtPicker inherits VerticalLayout {
+    in property <string> panel;
+    callback navigate(string);
+    spacing: 8px;
+    if root.panel == "art": VerticalLayout {
+        spacing: 8px;
+        Action { label: "Slideshow"; primary: true; activated => { Art.request("slideshow", ""); } }
+        Action { label: "Pin current album"; activated => { Art.request("pin", "current"); } }
+        Action { label: "Choose an album"; activated => { root.navigate("albums"); } }
+        Note { text: "Tap anywhere or press Escape to return. Pinning keeps one cover on screen without changing playback."; }
+    }
+    if root.panel == "albums": VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            Action { label: "Search Jellyfin"; primary: true; activated => { root.navigate("art-search"); } }
+            if Art.count > 15: Action { label: "Previous"; enabled: Art.offset > 0; activated => { Art.request("previous", ""); } }
+            if Art.count > 15: Action { label: "Next"; enabled: Art.offset + 15 < Art.count; activated => { Art.request("next", ""); } }
+        }
+        Rectangle {
+            private property <length> cell: self.width / 5;
+            height: ceil(Art.thumbnails.length / 5) * self.cell;
+            for thumb[i] in Art.thumbnails: Rectangle {
+                x: mod(i, 5) * parent.cell;
+                y: floor(i / 5) * parent.cell;
+                width: parent.cell - 6px;
+                height: self.width;
+                background: Colors.panel;
+                accessible-role: button;
+                accessible-label: "Saved cover " + (Art.offset + i + 1);
+                accessible-enabled: thumb.cover.width > 0;
+                accessible-action-default => { if thumb.cover.width > 0 { Art.request("display", thumb.id); } }
+                Image { width: parent.width; height: parent.height; source: thumb.cover; image-fit: contain; }
+                if thumb.cover.width == 0: Note { text: "Unavailable"; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { enabled: thumb.cover.width > 0; clicked => { Art.request("display", thumb.id); } }
+            }
+        }
+    }
+    if root.panel == "art-search": Search { cancel => { root.navigate("albums"); } }
+    if root.panel == "art-results": VerticalLayout {
+        spacing: 8px;
+        Action { label: "New search"; activated => { root.navigate("art-search"); } }
+        for album in Art.albums: Action {
+            label: album.title;
+            detail: album.artist;
+            activated => { Art.request("pin", album.id); }
+        }
+    }
+}

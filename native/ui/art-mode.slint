@@ -1,0 +1,44 @@
+export struct ArtLayer { cover: image, fill: image }
+export struct ArtThumb { id: string, cover: image }
+export struct ArtAlbum { id: string, title: string, artist: string }
+
+export global Art {
+    in property <bool> active;
+    in property <bool> upper;
+    in property <ArtLayer> first;
+    in property <ArtLayer> second;
+    in property <[ArtThumb]> thumbnails;
+    in property <[ArtAlbum]> albums;
+    in property <int> offset;
+    in property <int> count;
+    in-out property <string> query;
+    in property <bool> automatic;
+    in property <int> interval: 30;
+    in property <int> days: 90;
+    callback activity();
+    callback dismiss();
+    callback request(string, string);
+    callback type-key(string);
+}
+
+export component ActivityArea inherits TouchArea {
+    pointer-event(event) => { Art.activity(); }
+    scroll-event(event) => { Art.activity(); reject }
+}
+
+component Slide inherits Rectangle {
+    in property <ArtLayer> layer;
+    Image { source: root.layer.fill; image-fit: cover; width: parent.width; height: parent.height; }
+    Image { source: root.layer.cover; image-fit: contain; width: parent.width; height: parent.height; }
+}
+
+export component ArtFrame inherits Rectangle {
+    background: black;
+    Slide { layer: Art.first; }
+    Slide {
+        layer: Art.second;
+        opacity: Art.upper ? 1 : 0;
+        animate opacity { duration: 2s; }
+    }
+    TouchArea { clicked => { Art.dismiss(); } }
+}

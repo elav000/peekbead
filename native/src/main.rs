@@ -1,3 +1,5 @@
+mod art_mode;
+mod art_picker;
 mod backend;
 mod cover;
 mod dashboard;
@@ -11,8 +13,8 @@ use slint::{ComponentHandle, Image, Timer, TimerMode};
 
 slint::include_modules!();
 
-#[derive(Default)]
 struct DisplayState {
+    art: std::rc::Rc<std::cell::RefCell<art_picker::Controller>>,
     artwork: Option<String>,
     timing: Option<PlaybackTiming>,
     original_cover: Option<image::RgbaImage>,
@@ -28,11 +30,29 @@ struct PlaybackTiming {
 }
 
 impl DisplayState {
-    fn apply(&mut self, window: &NowPlaying, update: Update) {
+    fn new(window: &NowPlaying, jobs: tokio::sync::watch::Sender<Option<backend::ArtJob>>) -> Self {
+        Self {
+            art: art_picker::Controller::install(window, jobs),
+            artwork: None,
+            timing: None,
+            original_cover: None,
+            cover_style: None,
+            preview_style: None,
+        }
+    }
+
+    fn apply(&mut self, window: &NowPlaying, update: Update, now: Duration) {
         match update {
-            Update::Snapshot(snapshot, sampled_at) => self.snapshot(window, *snapshot, sampled_at),
+            Update::Snapshot(snapshot, sampled_at) => {
+                self.snapshot(window, &snapshot, sampled_at);
+                self.art.borrow_mut().sync(window, &snapshot, now);
+            }
+            Update::Art(serial, result) => {
+                self.art.borrow_mut().receive(window, serial, result, now)
+            }
             Update::Offline => {
-                self.snapshot(window, Snapshot::default(), Instant::now());
+                self.art.borrow_mut().offline(window);
+                self.snapshot(window, &Snapshot::default(), Instant::now());
                 window.set_busy(false);
                 window.global::<Dashboard>().set_sending(false);
             }
@@ -50,8 +70,8 @@ impl DisplayState {
         }
     }
 
-    fn snapshot(&mut self, window: &NowPlaying, snapshot: Snapshot, sampled_at: Instant) {
-        dashboard::sync(window, &snapshot);
+    fn snapshot(&mut self, window: &NowPlaying, snapshot: &Snapshot, sampled_at: Instant) {
+        dashboard::sync(window, snapshot);
         let device = snapshot.selected();
         let playback = snapshot.playback();
         let device_id = device.map(|value| value.id.as_str()).unwrap_or_default();
@@ -110,7 +130,7 @@ impl DisplayState {
                     })
                 });
         } else {
-            let (title, detail, action) = message(&snapshot);
+            let (title, detail, action) = message(snapshot);
             window.set_message(if title.is_empty() {
                 window.get_clock()
             } else {
@@ -345,6 +365,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .global::<Dashboard>()
         .set_screen(current_screen.into());
     window.window().set_fullscreen(options.fullscreen);
+    let (art, jobs) = tokio::sync::watch::channel(None);
     let (send_update, updates) = mpsc::channel();
     let (commands, receive_command) = tokio::sync::mpsc::channel(2);
     let (view, receive_view) = tokio::sync::watch::channel(Some(current_screen));
@@ -371,8 +392,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(error) => eprintln!("Could not open the PeekBead service: {error}"),
                 }
             }
-            if let Err(error) =
-                backend::run(options.port, send_update, receive_command, receive_view).await
+            if let Err(error) = backend::run(
+                options.port,
+                send_update,
+                receive_command,
+                receive_view,
+                jobs,
+            )
+            .await
             {
                 eprintln!("PeekBead connection stopped: {error}");
             }
@@ -383,7 +410,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sender = commands.clone();
     window.on_control(move |action| {
         let Some(window) = weak.upgrade() else { return };
-        if window.get_busy() || !window.get_can_control() {
+        if window.global::<Art>().get_active() || window.get_busy() || !window.get_can_control() {
             return;
         }
         if !matches!(action.as_str(), "PreviousTrack" | "PlayPause" | "NextTrack") {
@@ -396,13 +423,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if sender.try_send(command).is_ok() {
             window.set_busy(true);
             window.set_error("".into());
-        }
-    });
-
-    let weak = window.as_weak();
-    window.global::<Dashboard>().on_navigate(move |panel| {
-        if let Some(window) = weak.upgrade() {
-            dashboard::navigate(&window, &panel);
         }
     });
 
@@ -445,7 +465,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
 
     let weak = window.as_weak();
-    let mut state = DisplayState::default();
+    let mut state = DisplayState::new(&window, art);
+    let clock = Instant::now();
     let mut announced = Some(current_screen);
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(150), move || {
@@ -465,9 +486,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             window.set_visible_view(visible);
             let _ = view.send(screen);
         }
+        let now = clock.elapsed();
         for update in updates.try_iter() {
-            state.apply(&window, update);
+            state.apply(&window, update, now);
         }
+        state.art.borrow_mut().tick(&window, now);
         if visible {
             dashboard::clock(&window);
             if window.get_playback_state() == "idle"
@@ -489,7 +512,7 @@ mod ui_tests {
     use i_slint_backend_testing::{ElementHandle, TestingBackend, TestingBackendOptions};
     use slint::PhysicalSize;
 
-    fn button(app: &NowPlaying, label: &str) -> ElementHandle {
+    pub(crate) fn button(app: &NowPlaying, label: &str) -> ElementHandle {
         ElementHandle::find_by_accessible_label(app, label)
             .find(|element| {
                 element.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Button)
@@ -497,8 +520,7 @@ mod ui_tests {
             .unwrap_or_else(|| panic!("missing {label:?}"))
     }
 
-    #[test]
-    fn touchscreen_layout_and_device_settings_at_800_by_480() {
+    pub(crate) fn touchscreen() -> NowPlaying {
         slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
             mock_time: true,
             renderer_name: Some("software".into()),
@@ -507,10 +529,29 @@ mod ui_tests {
         .unwrap();
         let app = NowPlaying::new().unwrap();
         app.window().set_size(PhysicalSize::new(800, 480));
-        let weak = app.as_weak();
-        app.global::<Dashboard>()
-            .on_navigate(move |panel| dashboard::navigate(&weak.unwrap(), &panel));
-        let mut displayed = DisplayState::default();
+        app
+    }
+
+    pub(crate) fn capture(app: &NowPlaying, name: &str) {
+        let pixels = app.window().take_snapshot().unwrap();
+        assert_eq!((pixels.width(), pixels.height()), (800, 480));
+        if let Some(directory) = std::env::var_os("PEEKBEAD_UI_TEST_IMAGES") {
+            image::save_buffer(
+                std::path::Path::new(&directory).join(name),
+                pixels.as_bytes(),
+                pixels.width(),
+                pixels.height(),
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn touchscreen_layout_and_device_settings_at_800_by_480() {
+        let app = touchscreen();
+        let (art, _jobs) = tokio::sync::watch::channel(None);
+        let mut displayed = DisplayState::new(&app, art);
         let snapshot = serde_json::from_value(json!({
             "status": "ready", "selected": "demo-player", "theme": "tokyo", "coverStyle": {"radius": 18},
             "devices": [{
@@ -520,7 +561,11 @@ mod ui_tests {
                     "sampleRate": 96000, "artworkUrl": "/static/demo-cover.webp"}
             }]
         })).unwrap();
-        displayed.snapshot(&app, snapshot, Instant::now());
+        displayed.apply(
+            &app,
+            Update::Snapshot(Box::new(snapshot), Instant::now()),
+            Duration::ZERO,
+        );
         displayed.apply(
             &app,
             Update::Artwork(
@@ -529,6 +574,7 @@ mod ui_tests {
                     .unwrap()
                     .into_rgba8(),
             ),
+            Duration::ZERO,
         );
         dashboard::clock(&app);
         app.show().unwrap();
@@ -541,21 +587,7 @@ mod ui_tests {
                 .is_some()
         );
 
-        let capture = |name: &str| {
-            let pixels = app.window().take_snapshot().unwrap();
-            assert_eq!((pixels.width(), pixels.height()), (800, 480));
-            if let Some(directory) = std::env::var_os("PEEKBEAD_UI_TEST_IMAGES") {
-                image::save_buffer(
-                    std::path::Path::new(&directory).join(name),
-                    pixels.as_bytes(),
-                    pixels.width(),
-                    pixels.height(),
-                    image::ColorType::Rgba8,
-                )
-                .unwrap();
-            }
-        };
-        capture("playback.png");
+        capture(&app, "playback.png");
 
         button(&app, "Display menu").invoke_accessible_default_action();
         button(&app, "Settings").invoke_accessible_default_action();
@@ -563,7 +595,7 @@ mod ui_tests {
         button(&app, "Album cover").invoke_accessible_default_action();
         assert_eq!(app.global::<Dashboard>().get_panel(), "cover");
         displayed.refresh_artwork(&app);
-        capture("cover-settings.png");
+        capture(&app, "cover-settings.png");
         button(&app, "Back").invoke_accessible_default_action();
         button(&app, "Jellyfin").invoke_accessible_default_action();
         button(&app, "Connection").invoke_accessible_default_action();

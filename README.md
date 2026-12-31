@@ -75,6 +75,18 @@ Quick Connect saves the access token in `~/.config/peekbead/connection.json` by 
 - **Modules → Services → Manage services** adds health URLs for your NAS, containers, or other home services.
 - **Settings → Jellyfin → Updates** pauses polling. Playback checks also pause when no visible screen is following Jellyfin. Players that support Jellyfin remote control get previous, play/pause, and next buttons.
 
+## Art Mode
+
+Open **Modules → Art Mode** in either display. Play music on the selected Jellyfin device to collect its covers, or add a cover by searching for an album. PeekBead never scans your library or starts playback for Art Mode.
+
+- **Slideshow** shuffles saved covers, showing each once per cycle. A single cover stays still. The whole cover fits over a dark, blurred background; changes fade over two seconds.
+- **Pin current album** holds the selected player's cover, even when paused. **Choose an album** lets you scroll through saved covers offline or **Search Jellyfin** by album title with the touch keyboard or a physical keyboard. Submit to search the connected account; only selecting a result saves its artwork.
+- Tap, click or press **Escape** to return to the previous screen. Manual slideshows and pins ignore playback changes and don't reopen on restart. Each display runs independently.
+
+In **Settings → Art Mode**, enable automatic display (off by default) to start a slideshow after five uninterrupted minutes idle or paused on the Jellyfin screen. Playback resumes the player view. Automatic entry requires a reporting device and active polling; it won't cover settings, setup or Services. Set the interval (30 seconds by default, 5–3600 seconds) and retention (90 days by default, 1–365 days). The browser and native app share these settings and the cache when using the same service.
+
+The service stores up to 500 MB of covers in `~/.cache/peekbead/art-mode/` (`$XDG_CACHE_HOME/peekbead/art-mode/` if set, or `$PEEKBEAD_HOME/cache/art-mode/` with a custom home). It evicts least recently played covers first. Age starts at last play or when a new cover is explicitly saved; browsing, viewing and paused polling don't renew it. An expired pin stays on screen until dismissed. Saved covers survive restarts and Jellyfin outages; authentication rejection blocks access, and replacing or removing the saved connection clears its cache.
+
 ## Browser mode
 
 Open [the local display](http://127.0.0.1:8765) in Chromium while the native app is running, or run `~/.local/bin/peekbead` for browser-only use.

@@ -1,8 +1,10 @@
 import { Palette } from "std-widgets.slint";
+import { ActivityArea, ArtFrame, Art } from "art-mode.slint";
+export { ArtLayer, ArtThumb, ArtAlbum } from "art-mode.slint";
 import { Colors } from "colors.slint";
 import { Action, Label, Note, Marquee } from "widgets.slint";
 import { Dashboard, Panels, ServicesScreen } from "panels.slint";
-export { Colors, Dashboard }
+export { Colors, Dashboard, Art }
 export { DeviceRow, ServiceRow, CityRow, Named } from "panels.slint";
 
 component HeaderButton inherits Rectangle {
@@ -40,7 +42,7 @@ component HeaderButton inherits Rectangle {
         fill: root.filled ? Colors.foreground : transparent;
         commands: root.path;
     }
-    TouchArea { clicked => { root.clicked(); } }
+    ActivityArea { clicked => { root.clicked(); } }
 }
 
 component ClockFace inherits Rectangle {
@@ -121,7 +123,7 @@ component Control inherits Rectangle {
             : "M4 2 L13 8 L4 14 Z";
     }
 
-    touch := TouchArea {
+    touch := ActivityArea {
         enabled: root.enabled;
         clicked => { root.activated(); }
     }
@@ -163,11 +165,13 @@ export component NowPlaying inherits Window {
     in property <bool> visible-view: true;
     in property <bool> live;
     out property <length> artwork-size: hero.cover-size;
-    private property <bool> menu-open;
+    out property <bool> menu-open;
     private property <bool> header-shown: true;
     private property <bool> hideable: Dashboard.screen == "jellyfin" && (playback-state == "playing" || playback-state == "paused") && message == "";
     private property <bool> header-controls: !hideable || header-shown;
     private property <bool> large: Dashboard.large-cover && has-cover && Dashboard.screen == "jellyfin" && message == "";
+
+    public function focus-frame() { keyboard.focus(); }
 
     function toggle-header() {
         if (root.hideable) {
@@ -210,6 +214,15 @@ export component NowPlaying inherits Window {
     changed background => { root.update-widget-colors(); }
 
     keyboard := FocusScope {
+        capture-key-pressed(event) => {
+            if Art.active {
+                if event.text == Key.Escape { Art.dismiss(); }
+                accept
+            } else {
+                Art.activity();
+                reject
+            }
+        }
         key-pressed(event) => {
             if (event.text == Key.F11) {
                 root.full-screen = !root.full-screen;
@@ -228,7 +241,7 @@ export component NowPlaying inherits Window {
             }
         }
 
-        TouchArea { clicked => { root.toggle-header(); } }
+        ActivityArea { clicked => { root.toggle-header(); } }
 
         if Dashboard.screen == "services": ServicesScreen {
             x: root.inset;
@@ -449,7 +462,7 @@ export component NowPlaying inherits Window {
                 height: 1px;
                 background: Colors.line;
             }
-            if root.header-controls: TouchArea { clicked => { root.toggle-header(); } }
+            if root.header-controls: ActivityArea { clicked => { root.toggle-header(); } }
             if root.header-controls: Label {
                 x: root.inset;
                 height: parent.height;
@@ -523,5 +536,6 @@ export component NowPlaying inherits Window {
         if Dashboard.panel != "": Panels {
             close => { root.close-panel(); }
         }
+        if Art.active: ArtFrame {}
     }
 }

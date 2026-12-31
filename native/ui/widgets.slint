@@ -1,3 +1,4 @@
+import { ActivityArea } from "art-mode.slint";
 import { Colors } from "colors.slint";
 
 export component Label inherits Text {
@@ -14,11 +15,12 @@ export component Note inherits Text {
 
 export component Action inherits Rectangle {
     in property <string> label;
+    in property <string> detail;
     in property <bool> enabled: true;
     in property <bool> selected: false;
     in property <bool> primary: false;
     callback activated();
-    min-height: 44px;
+    min-height: detail == "" ? 44px : 56px;
     preferred-width: caption.preferred-width + 26px;
     border-radius: 8px;
     border-width: 1px;
@@ -27,18 +29,27 @@ export component Action inherits Rectangle {
     opacity: !enabled ? 0.55 : pointer.pressed ? 0.7 : 1;
     forward-focus: keys;
     accessible-role: button;
-    accessible-label: label;
+    accessible-label: detail == "" ? label : label + " · " + detail;
     accessible-enabled: enabled;
     accessible-action-default => { if (root.enabled) { root.activated(); } }
 
     caption := Label {
         x: 13px;
+        y: 0;
         width: parent.width - 26px;
+        height: root.detail == "" ? parent.height : 32px;
         color: root.primary ? Colors.on-accent : Colors.foreground;
         font-size: 16px;
         font-weight: 650;
         text: root.label;
         vertical-alignment: center;
+    }
+
+    if root.detail != "": Label {
+        x: 13px;
+        y: 30px;
+        width: parent.width - 26px;
+        text: root.detail;
     }
 
     keys := FocusScope {
@@ -51,7 +62,7 @@ export component Action inherits Rectangle {
         }
     }
 
-    pointer := TouchArea {
+    pointer := ActivityArea {
         enabled: root.enabled;
         clicked => { root.activated(); }
     }
@@ -159,5 +170,5 @@ export component Marquee inherits Rectangle {
         }
     }
 
-    TouchArea { clicked => { root.replay(); } }
+    ActivityArea { clicked => { root.replay(); } }
 }

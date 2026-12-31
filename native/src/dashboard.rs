@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::{
-    CityRow, Colors, Dashboard, DeviceRow, Named, NowPlaying, ServiceRow,
+    Art, CityRow, Colors, Dashboard, DeviceRow, Named, NowPlaying, ServiceRow,
     backend::{City, Command, Snapshot},
 };
 
@@ -22,6 +22,12 @@ fn set_rows<T: Clone + PartialEq + 'static>(
 pub fn sync(window: &NowPlaying, snapshot: &Snapshot) {
     let dashboard = window.global::<Dashboard>();
     dashboard.set_online(!snapshot.status.is_empty());
+    if snapshot.art_mode.interval_seconds != 0 {
+        let art = window.global::<Art>();
+        art.set_automatic(snapshot.art_mode.automatic);
+        art.set_interval(snapshot.art_mode.interval_seconds as i32);
+        art.set_days(snapshot.art_mode.max_age_days);
+    }
     dashboard.set_demo(snapshot.demo);
     dashboard.set_shared(snapshot.shared);
     dashboard.set_updates_paused(snapshot.updates_paused);
@@ -244,6 +250,10 @@ pub fn clock(window: &NowPlaying) {
 pub fn command(action: &str, a: &str, b: &str, c: &str) -> Option<Command> {
     let (endpoint, payload) = match action {
         "selection" => ("selection", json!({"action": a, "id": b, "name": c})),
+        "art-mode" => (
+            "art-mode",
+            json!({"automatic": a == "true", "intervalSeconds": b.parse::<u32>().ok()?, "maxAgeDays": c.parse::<u32>().ok()?}),
+        ),
         "layout" => ("playback-layout", json!({"layout": a})),
         "cover" => (
             "cover-style",
@@ -310,6 +320,7 @@ pub fn command_finished(window: &NowPlaying, command: Command, result: Result<Va
             dashboard.set_cities(Rc::new(VecModel::from(rows)).into());
         }
         Ok(_) => match (command.endpoint, dashboard.get_panel().as_str()) {
+            ("art-mode", "art-mode") => navigate(window, "settings"),
             ("selection", "rename") => navigate(window, "devices"),
             ("cover-style" | "title-scroll" | "clock-weather", "cover" | "scroll" | "glance") => {
                 navigate(window, "settings")

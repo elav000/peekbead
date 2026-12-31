@@ -20,10 +20,36 @@ pub fn styled(source: &RgbaImage, size: u32, contain: bool, radius: f32, edge: f
         let alpha = ((0.5 - distance) / edge.max(1.0)).clamp(0.0, 1.0);
         pixel.0[3] = (f32::from(pixel.0[3]) * alpha).round() as u8;
     }
-    let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+    image(&pixels)
+}
+
+/// Send only pixels across threads; Slint image handles are local to the UI.
+pub struct Slide {
+    pub cover: RgbaImage,
+    pub fill: RgbaImage,
+}
+
+impl Slide {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let cover = image::load_from_memory(bytes).ok()?;
+        let small = cover.thumbnail(96, 96).into_rgba8();
+        let mut fill = image::imageops::blur(&small, 3.0);
+        for pixel in fill.pixels_mut() {
+            for channel in &mut pixel.0[..3] {
+                *channel = (u16::from(*channel) * 35 / 100) as u8;
+            }
+        }
+        Some(Self {
+            cover: cover.into_rgba8(),
+            fill,
+        })
+    }
+}
+
+pub fn image(pixels: &RgbaImage) -> Image {
+    Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
         pixels.as_raw(),
         pixels.width(),
         pixels.height(),
-    );
-    Image::from_rgba8(buffer)
+    ))
 }

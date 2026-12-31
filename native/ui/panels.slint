@@ -1,4 +1,5 @@
 import { AboutSlint, CheckBox, ComboBox, LineEdit, ScrollView, Slider } from "std-widgets.slint";
+import { ArtPicker, ArtSettings } from "art-picker.slint";
 import { Colors } from "colors.slint";
 import { Action, Label, Note } from "widgets.slint";
 
@@ -63,9 +64,12 @@ export component Panels inherits Rectangle {
     private property <string> key: Dashboard.panel;
     private property <string> parent-panel: key == "connection" || key == "updates" ? "jellyfin"
         : key == "rename" ? "devices"
-        : key == "service-settings" ? "modules"
+        : key == "service-settings" || key == "art" ? "modules"
+        : key == "albums" ? "art" : key == "art-search" || key == "art-results" ? "albums"
         : key == "devices" || key == "modules" || key == "settings" || key == "about" ? "" : "settings";
     private property <string> title: key == "devices" ? "Playback devices" : key == "modules" ? "Modules"
+        : key == "art" || key == "art-mode" ? "Art Mode" : key == "albums" ? "Choose an album"
+        : key == "art-search" || key == "art-results" ? "Search Jellyfin"
         : key == "theme" ? "Theme" : key == "layout" ? "Layout" : key == "cover" ? "Album cover"
         : key == "scroll" ? "Title scrolling" : key == "glance" ? "Clock & weather" : key == "jellyfin" ? "Jellyfin"
         : key == "connection" ? "Jellyfin connection" : key == "updates" ? "Jellyfin updates"
@@ -77,7 +81,7 @@ export component Panels inherits Rectangle {
     Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: min(parent.width - 20px, 570px);
+        width: min(parent.width - 20px, root.key == "art-search" ? 660px : 570px);
         height: min(parent.height - 20px, 426px);
         background: Colors.background;
         border-color: Colors.line;
@@ -125,6 +129,7 @@ export component Panels inherits Rectangle {
                         Action { label: "Theme"; activated => { Dashboard.navigate("theme"); } }
                         Action { label: "Layout"; activated => { Dashboard.navigate("layout"); } }
                         Action { label: "Album cover"; activated => { Dashboard.navigate("cover"); } }
+                        Action { label: "Art Mode"; activated => { Dashboard.navigate("art-mode"); } }
                         Action { label: "Title scrolling"; activated => { Dashboard.navigate("scroll"); } }
                         Action { label: "Clock & weather"; activated => { Dashboard.navigate("glance"); } }
                         Action { label: "Jellyfin"; activated => { Dashboard.navigate("jellyfin"); } }
@@ -141,7 +146,16 @@ export component Panels inherits Rectangle {
                             selected: Dashboard.screen == "services";
                             activated => { Dashboard.screen = "services"; root.close(); }
                         }
+                        Action { label: "Art Mode"; activated => { Dashboard.navigate("art"); } }
                         Action { label: "Manage services"; activated => { Dashboard.navigate("service-settings"); } }
+                    }
+                    if root.key == "art-mode": ArtSettings {
+                        enabled: Dashboard.online && !Dashboard.sending;
+                        save(a, b, c) => { Dashboard.send("art-mode", a, b, c); }
+                    }
+                    if root.key == "art" || root.key == "albums" || root.key == "art-search" || root.key == "art-results": ArtPicker {
+                        panel: root.key;
+                        navigate(panel) => { Dashboard.navigate(panel); }
                     }
                     if root.key == "jellyfin": VerticalLayout {
                         spacing: 8px;
