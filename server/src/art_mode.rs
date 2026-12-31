@@ -128,14 +128,20 @@ impl ArtMode {
         if self.access.available == available {
             return None;
         }
-        self.queue.clear();
         if !available {
-            // Even a quick reauthorization must not revive a request started before denial.
-            self.access.generation = Uuid::new_v4().simple().to_string();
-            self.offers.clear();
+            return Some(self.deny());
         }
-        self.access.available = available;
+        self.queue.clear();
+        self.access.available = true;
         Some(self.access.clone())
+    }
+
+    fn deny(&mut self) -> Access {
+        self.queue.clear();
+        self.offers.clear();
+        self.access.generation = Uuid::new_v4().simple().to_string();
+        self.access.available = false;
+        self.access.clone()
     }
 }
 
@@ -383,12 +389,12 @@ pub async fn reject_credentials(app: &App, generation: &str) {
         if model.art_mode.generation() != generation {
             return;
         }
-        model.art_mode.authorize("unauthenticated")
+        // Unlike serial session polls, a concurrent 401 can invalidate an
+        // in-flight reauthorization even when access is already denied.
+        model.art_mode.deny()
     };
-    if let Some(access) = access {
-        persist_access(app.clone(), access).await;
-        app.publish();
-    }
+    persist_access(app.clone(), access).await;
+    app.publish();
 }
 
 pub async fn check_response<T>(

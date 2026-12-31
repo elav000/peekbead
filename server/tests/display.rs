@@ -1079,6 +1079,49 @@ async fn art_mode_stale_sessions_success_cannot_undo_search_denial() {
 }
 
 #[tokio::test]
+async fn art_mode_repeated_401_invalidates_an_inflight_reauthorization() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    {
+        let mut session = fake.session.lock().unwrap();
+        session[0]["Id"] = json!("1".repeat(32));
+        session[0]["SupportsRemoteControl"] = json!(true);
+    }
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    wait_for_cover(&base, "").await;
+    let reject = || {
+        command(
+            &base,
+            "playback",
+            json!({"id":"desk","command":"PlayPause"}),
+        )
+    };
+    assert_eq!(reject().await.status(), 403);
+    snapshot(&mut socket, ART_WAIT, |s| {
+        s["artMode"]["available"] == false
+    })
+    .await;
+
+    // The next poll captures a success, but a second rejection arrives first.
+    fake.delay_poll.store(true, Ordering::Relaxed);
+    timeout(Duration::from_secs(7), fake.delayed.notified())
+        .await
+        .unwrap();
+    *fake.session.lock().unwrap() = json!(503);
+    assert_eq!(reject().await.status(), 403);
+    fake.release.notify_one();
+    let state = snapshot(&mut socket, ART_WAIT, |s| {
+        s["artMode"]["available"] == true || s["status"] == "unavailable"
+    })
+    .await;
+    assert_eq!(state["artMode"]["available"], false);
+    assert_eq!(art_get(&base, "").await.status(), 403);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn art_mode_playback_401_blocks_cache_but_control_403_does_not() {
     let temp = tempfile::tempdir().unwrap();
     let (fake, _, upstream) = art_server(temp.path()).await;
