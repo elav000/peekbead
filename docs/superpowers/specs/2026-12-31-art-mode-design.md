@@ -14,6 +14,12 @@ Manual only works during music but requires intervention when idle. Automatic on
 - Shuffle distinct albums once per cycle, avoiding immediate repeats across cycles. Refresh membership during rotation. Skip unreadable files, hold a single usable cover still. With none, skip automatic entry and explain how to populate the cache on manual selection, outside the frame. Return if the last image disappears.
 - Settings in both clients: automatic mode, rotation interval (default 30 seconds), maximum cache age (default 90 days). Persist and validate via the shared service.
 
+## Approved extension: pinned artwork and touch search
+
+A physical CD needs a stationary sleeve, not a slideshow. Manual entry offers Slideshow, Pin current album, or Choose an album. The latter opens a scrollable grid of cached covers (usable offline) and Search Jellyfin. Instead of relying on a desktop keyboard that may not appear, both clients show a built-in touch keyboard on search, with letters, spaces, digits, punctuation, backspace, clear, search and cancel. Support physical typing too. Fit 800 × 480 without obscuring input. Hide keyboard on submit and show selectable album titles and artists. Search only on request, scoped to the configured Jellyfin user, not a library scan. Only selecting an album downloads it into the shared cache. Treat explicit selection of a new cover as its initial retention date, not a playback event. Browsing cached items never renews age.
+
+Pinned art uses the same fullscreen treatment, without rotation or indicators, and ignores playback changes. A tap or Escape exits; no persistent pin across restart. Preserve the displayed image in memory during expiry, but clear on connection replacement or auth denial. Never initiate playback. Explain empty, unavailable and failed requests outside the frame. Discard stale responses on cancel or account change.
+
 ## Cache constraints
 
 - Save successful, validated artwork for the selected playback to local disk during normal use, including track changes while the frame is visible. Do not depend on the player UI requesting the image. Deduplicate by Jellyfin album identity where possible, otherwise stable artwork identity. Refresh changed artwork and record last play even on cache hits. Viewing slides, polling a paused track and restarting must not renew age.
