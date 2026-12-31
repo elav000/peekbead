@@ -24,6 +24,9 @@ struct Cover {
     // Only in-flight downloads need to observe imports and successful cache-hit pins.
     #[serde(skip)]
     selection: u64,
+    // An explicit pin also supersedes playback still queued behind a different album.
+    #[serde(skip)]
+    pinned_through: u64,
     played: u64,
     size: u64,
     digest: String,
@@ -112,6 +115,7 @@ impl ArtCache {
             revision: revision.to_owned(),
             id: Uuid::new_v4().simple().to_string(),
             selection: self.version + 1,
+            pinned_through: 0,
             played,
             size: jpeg.len() as u64,
             digest: format!("{:x}", Sha256::digest(&jpeg)),
@@ -150,11 +154,18 @@ impl ArtCache {
             .any(|cover| cover.album == album && cover.selection > since)
     }
 
-    pub fn pin_cached(&mut self, album: &str, revision: &str) -> Option<String> {
+    pub fn pinned_after(&self, album: &str, sequence: u64) -> bool {
+        self.covers
+            .iter()
+            .any(|cover| cover.album == album && sequence <= cover.pinned_through)
+    }
+
+    pub fn pin_cached(&mut self, album: &str, revision: &str, observations: u64) -> Option<String> {
         let index = self.matching(album, revision)?;
         self.version += 1;
         let cover = &mut self.covers[index];
         cover.selection = self.version;
+        cover.pinned_through = observations;
         Some(cover.id.clone())
     }
 

@@ -302,7 +302,7 @@ pub async fn playback(app: &App, payload: &Value) -> ApiResult {
     if !matches!(command, "PreviousTrack" | "PlayPause" | "NextTrack") {
         return Err("Choose Previous, Play/Pause, or Next.".into());
     }
-    let (connection, session) = {
+    let (connection, session, generation) = {
         let model = app.model();
         let jellyfin = &model.jellyfin;
         let unavailable = || {
@@ -323,12 +323,16 @@ pub async fn playback(app: &App, payload: &Value) -> ApiResult {
                 .control()
                 .ok_or_else(unavailable)?
                 .to_owned(),
+            model.art_mode.generation().to_owned(),
         )
     };
-    connection
-        .playback(&app.client, &session, command)
-        .await
-        .map_err(|(status, message)| ApiError(status, message))?;
+    if let Err((status, message)) = connection.playback(&app.client, &session, command).await {
+        if status == StatusCode::UNAUTHORIZED {
+            art_mode::reject_credentials(app, &generation).await;
+            return Err(ApiError(StatusCode::FORBIDDEN, message));
+        }
+        return Err(ApiError(status, message));
+    }
     if app.model().jellyfin.same_connection(&connection) {
         app.playback_refresh.notify_one();
     }
@@ -429,9 +433,13 @@ pub async fn poll(app: App, demo: bool) {
     let started = Instant::now();
     loop {
         changed.borrow_and_update();
-        let (connection, paused) = {
+        let (connection, paused, generation) = {
             let model = app.model();
-            (model.jellyfin.active().cloned(), model.jellyfin.paused)
+            (
+                model.jellyfin.active().cloned(),
+                model.jellyfin.paused,
+                model.art_mode.generation().to_owned(),
+            )
         };
         if demo && !paused {
             app.model()
@@ -447,6 +455,7 @@ pub async fn poll(app: App, demo: bool) {
                 let mut model = app.model();
                 if changed.has_changed().unwrap_or(true)
                     || !model.jellyfin.same_connection(&connection)
+                    || model.art_mode.generation() != generation
                 {
                     continue;
                 }
@@ -498,16 +507,25 @@ pub async fn poll_album(app: App) {
                     jellyfin.status == "ready"
                         && !jellyfin.album_years.iter().any(|(cached, _)| cached == id)
                 })
-                .map(|(config, id)| (config.clone(), id.to_owned()))
+                .map(|(config, id)| {
+                    (
+                        config.clone(),
+                        id.to_owned(),
+                        model.art_mode.generation().to_owned(),
+                    )
+                })
         };
-        let Some((connection, id)) = query else {
+        let Some((connection, id, generation)) = query else {
             let _ = updates.changed().await;
             continue;
         };
-        let year = tokio::select! {
+        let result = tokio::select! {
             year = connection.album_year(&app.client, &id) => year,
             _ = changed.changed() => continue,
         };
+        let year = art_mode::check_response(&app, &generation, result)
+            .await
+            .ok();
         {
             let mut model = app.model();
             if !model.jellyfin.same_connection(&connection) {

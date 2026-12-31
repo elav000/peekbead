@@ -12,6 +12,7 @@ use crate::{
 
 const PAGE: usize = 15;
 const UNAVAILABLE: &str = "Art Mode unavailable. Check your Jellyfin connection.";
+const RECONNECTING: &str = "PeekBead is reconnecting.";
 const EMPTY: &str =
     "No usable covers yet. Play music on Jellyfin or choose an album to save its cover.";
 
@@ -134,7 +135,7 @@ impl Controller {
             // Hold the visible slide, but never fetch until the subscription confirms scope.
             self.jobs.send_replace(None);
         } else {
-            self.unavailable(window, "PeekBead is reconnecting.");
+            self.unavailable(window, RECONNECTING);
         }
     }
 
@@ -142,6 +143,13 @@ impl Controller {
         let changed = snapshot.art_mode.generation != self.settings.generation
             || snapshot.art_mode.available != self.settings.available;
         self.settings = snapshot.art_mode.clone();
+        let dashboard = window.global::<Dashboard>();
+        if !self.connected
+            && dashboard.get_panel() == "art"
+            && dashboard.get_notice() == RECONNECTING
+        {
+            dashboard.set_notice("".into());
+        }
         self.connected = true;
         if changed {
             self.unavailable(
@@ -556,6 +564,30 @@ mod art_mode_native {
         let commands = commands.borrow();
         assert_eq!(commands.len(), 0);
         assert!(jobs.borrow().is_none());
+    }
+
+    #[test]
+    fn reconnect_with_same_generation_clears_only_the_reconnecting_notice() {
+        let app = touchscreen();
+        let (tx, _) = watch::channel(None);
+        let controller = Controller::install(&app, tx);
+        let dashboard = app.global::<Dashboard>();
+        let sync = || {
+            controller
+                .borrow_mut()
+                .sync(&app, &snapshot("paused", "a"), Duration::ZERO)
+        };
+        sync();
+        dashboard.invoke_navigate("art".into());
+        controller.borrow_mut().offline(&app);
+        assert_eq!(dashboard.get_notice(), "PeekBead is reconnecting.");
+        sync();
+        assert_eq!(dashboard.get_panel(), "art");
+        assert_eq!(dashboard.get_notice(), "");
+        controller.borrow_mut().offline(&app);
+        dashboard.set_notice("Another error".into());
+        sync();
+        assert_eq!(dashboard.get_notice(), "Another error");
     }
 
     #[test]

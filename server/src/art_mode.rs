@@ -52,11 +52,13 @@ struct Observation {
     connection: Arc<Connection>,
     play: Option<Play>,
     observed: u64,
+    sequence: u64,
 }
 
 pub struct ArtMode {
     prefs: ArtPreferences,
     access: Access,
+    observations: u64,
     queue: VecDeque<Observation>,
     offers: VecDeque<(String, Artwork)>,
 }
@@ -74,6 +76,7 @@ impl ArtMode {
             Self {
                 prefs,
                 access,
+                observations: 0,
                 queue: VecDeque::new(),
                 offers: VecDeque::new(),
             },
@@ -91,7 +94,9 @@ impl ArtMode {
         if self.queue.len() == MAX_PENDING {
             self.queue.pop_front();
         }
+        self.observations += 1;
         self.queue.push_back(Observation {
+            sequence: self.observations,
             generation: self.access.generation.clone(),
             connection,
             play,
@@ -206,6 +211,7 @@ impl Archive {
         &mut self,
         play: Option<Play>,
         observed: u64,
+        sequence: u64,
         days: u32,
     ) -> Option<(Play, u64, u64)> {
         let path = self.root.join("last-play.json");
@@ -230,7 +236,10 @@ impl Archive {
         let played = self.last.as_ref()?.played;
         let (album, revision) = cover_key(&play.artwork);
         let cache = self.cache.as_mut()?;
-        if expired(played, days) || cache.touch(album, revision, played) {
+        if expired(played, days)
+            || cache.touch(album, revision, played)
+            || cache.pinned_after(album, sequence)
+        {
             return None;
         }
         Some((play, played, cache.version()))
@@ -272,20 +281,23 @@ pub async fn change(app: App, payload: Value) -> Result<(), ApiError> {
 async fn with_archive<T: Send + 'static>(
     app: &App,
     generation: &str,
-    work: impl FnOnce(&mut Archive, u32) -> T + Send + 'static,
+    work: impl FnOnce(&mut Archive, u32, u64) -> T + Send + 'static,
 ) -> Option<T> {
     let worker = app.clone();
     let expected = generation.to_owned();
     let result = spawn_blocking(move || {
         let mut archive = worker.archive.lock().expect("archive lock");
-        let days = {
+        let (days, observations) = {
             let model = worker.model();
             if !model.art_mode.permits(&expected) {
                 return None;
             }
-            model.art_mode.prefs.max_age_days
+            (
+                model.art_mode.prefs.max_age_days,
+                model.art_mode.observations,
+            )
         };
-        Some(work(&mut archive, days))
+        Some(work(&mut archive, days, observations))
     })
     .await
     .ok()??;
@@ -306,16 +318,13 @@ impl CoverQuery {
 
 pub async fn covers(State(app): State<App>, Query(query): Query<CoverQuery>) -> Response {
     let generation = query.expected(&app);
-    match with_archive(&app, &generation, |archive, _| {
-        archive
-            .cache
-            .as_ref()
-            .map(ArtCache::ids)
-            .unwrap_or_default()
+    match with_archive(&app, &generation, |archive, _, _| {
+        archive.cache.as_ref().map(ArtCache::ids)
     })
     .await
     {
-        Some(ids) => Json(ids).into_response(),
+        Some(Some(ids)) => Json(ids).into_response(),
+        Some(None) => cache_unavailable().into_response(),
         None => StatusCode::FORBIDDEN.into_response(),
     }
 }
@@ -343,7 +352,7 @@ async fn serve_cover(
     read: fn(&ArtCache, &str) -> Option<Vec<u8>>,
 ) -> Response {
     let generation = query.expected(&app);
-    match with_archive(&app, &generation, move |archive, _| {
+    match with_archive(&app, &generation, move |archive, _, _| {
         read(archive.cache.as_ref()?, &id)
     })
     .await
@@ -354,11 +363,32 @@ async fn serve_cover(
     }
 }
 
+fn cache_unavailable() -> ApiError {
+    ApiError(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Could not open the cover cache. Check display storage and permissions, then restart PeekBead.",
+    )
+}
+
 fn denied() -> ApiError {
     ApiError(
         StatusCode::FORBIDDEN,
         "Art Mode is not available for this connection.",
     )
+}
+
+pub async fn reject_credentials(app: &App, generation: &str) {
+    let access = {
+        let mut model = app.model();
+        if model.art_mode.generation() != generation {
+            return;
+        }
+        model.art_mode.authorize("unauthenticated")
+    };
+    if let Some(access) = access {
+        persist_access(app.clone(), access).await;
+        app.publish();
+    }
 }
 
 pub async fn check_response<T>(
@@ -372,17 +402,7 @@ pub async fn check_response<T>(
             "Could not retrieve artwork information from Jellyfin.",
         )),
         Err(ArtworkError::Unauthenticated) => {
-            let access = {
-                let mut model = app.model();
-                if model.art_mode.generation() != generation {
-                    return Err(denied());
-                }
-                model.art_mode.authorize("unauthenticated")
-            };
-            if let Some(access) = access {
-                persist_access(app.clone(), access).await;
-                app.publish();
-            }
+            reject_credentials(app, generation).await;
             Err(denied())
         }
     }
@@ -463,25 +483,28 @@ pub async fn pin(app: &App, payload: &Value) -> ApiResult {
     };
     let selected = now();
     let lookup = artwork.clone();
-    let (cached, version) = with_archive(app, generation, move |archive, _| {
+    let (cached, version) = with_archive(app, generation, move |archive, _, observations| {
         let (album, revision) = cover_key(&lookup);
         let cache = archive.cache.as_mut()?;
-        Some((cache.pin_cached(album, revision), cache.version()))
+        Some((
+            cache.pin_cached(album, revision, observations),
+            cache.version(),
+        ))
     })
     .await
     .ok_or_else(denied)?
-    .ok_or(ApiError::upstream("Could not open the cover cache."))?;
+    .ok_or_else(cache_unavailable)?;
     if let Some(id) = cached {
         return Ok(json!({"id":id}));
     }
     let result = connection.artwork(&app.client, &artwork).await;
     let (bytes, _) = check_response(app, generation, result).await?;
-    let id = with_archive(app, generation, move |archive, _| {
+    let id = with_archive(app, generation, move |archive, _, observations| {
         let (album, revision) = cover_key(&artwork);
         let failed = || ApiError::upstream("Could not save the album cover.");
         let cache = archive.cache.as_mut().ok_or_else(failed)?;
         // Reuse a concurrent import, but never overwrite a different intervening revision.
-        if let Some(id) = cache.pin_cached(album, revision) {
+        if let Some(id) = cache.pin_cached(album, revision, observations) {
             return Ok(id);
         }
         if cache.superseded(album, version) {
@@ -493,7 +516,9 @@ pub async fn pin(app: &App, payload: &Value) -> ApiResult {
         cache
             .store(album, revision, &bytes, selected)
             .map_err(|_| failed())?;
-        cache.pin_cached(album, revision).ok_or_else(failed)
+        cache
+            .pin_cached(album, revision, observations)
+            .ok_or_else(failed)
     })
     .await
     .ok_or_else(denied)??;
@@ -506,9 +531,10 @@ async fn save_play(app: &App, observation: Observation) -> bool {
         connection,
         play,
         observed,
+        sequence,
     } = observation;
-    let pending = with_archive(app, &generation, move |archive, days| {
-        archive.pending(play, observed, days)
+    let pending = with_archive(app, &generation, move |archive, days, _| {
+        archive.pending(play, observed, sequence, days)
     })
     .await;
     let Some(pending) = pending else {
@@ -521,7 +547,7 @@ async fn save_play(app: &App, observation: Observation) -> bool {
     let Ok((bytes, _)) = check_response(app, &generation, result).await else {
         return false;
     };
-    with_archive(app, &generation, move |archive, days| {
+    with_archive(app, &generation, move |archive, days, _| {
         let (album, revision) = cover_key(&play.artwork);
         expired(played, days)
             || archive.cache.as_mut().is_some_and(|cache| {

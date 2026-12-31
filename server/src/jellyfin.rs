@@ -176,10 +176,9 @@ impl Connection {
             })?;
         match response.status() {
             status if status.is_success() => Ok(()),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err((
-                StatusCode::FORBIDDEN,
-                "Jellyfin denied control of this player.",
-            )),
+            status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                Err((status, "Jellyfin denied control of this player."))
+            }
             StatusCode::NOT_FOUND => Err((StatusCode::CONFLICT, "The playback session has ended.")),
             _ => Err((
                 StatusCode::BAD_GATEWAY,
@@ -266,13 +265,21 @@ impl Connection {
         Err(ArtworkError::Unavailable)
     }
 
-    pub async fn album_year(&self, client: &Client, id: &str) -> Option<u64> {
+    pub async fn album_year(&self, client: &Client, id: &str) -> Result<u64, ArtworkError> {
         let response = self
             .request(client, reqwest::Method::GET, &format!("Items/{id}"))
             .send()
             .await
-            .ok()?;
-        let album: Value = response.error_for_status().ok()?.json().await.ok()?;
+            .map_err(|_| ArtworkError::Unavailable)?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return Err(ArtworkError::Unauthenticated);
+        }
+        let album: Value = response
+            .error_for_status()
+            .map_err(|_| ArtworkError::Unavailable)?
+            .json()
+            .await
+            .map_err(|_| ArtworkError::Unavailable)?;
         album["ProductionYear"]
             .as_u64()
             .filter(|year| (1000..=9999).contains(year))
@@ -283,6 +290,7 @@ impl Connection {
                     .ok()
                     .filter(|year| (1000..=9999).contains(year))
             })
+            .ok_or(ArtworkError::Unavailable)
     }
 }
 

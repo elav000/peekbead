@@ -393,10 +393,7 @@ async fn fetch_art(
     let generation = &job.generation;
     let read = |id: Option<&str>, thumb| cover_request(client, origin, generation, id, thumb);
     match job.request {
-        ArtRequest::Manifest => {
-            let response = art_response(read(None, false)).await?.error_for_status()?;
-            Ok(ArtReply::Manifest(response.json().await?))
-        }
+        ArtRequest::Manifest => Ok(ArtReply::Manifest(art_json(read(None, false)).await?)),
         ArtRequest::Thumbnails(ids) => {
             use futures_util::{TryStreamExt, stream};
             let page = stream::iter(ids)
@@ -464,14 +461,20 @@ async fn art_post<T: serde::de::DeserializeOwned>(
     endpoint: &str,
     payload: Value,
 ) -> Result<T, ArtError> {
-    let response = art_response(
+    art_json(
         client
             .post(format!("{origin}/api/{endpoint}"))
             .header("Origin", origin)
             .timeout(Duration::from_secs(20))
             .json(&payload),
     )
-    .await?;
+    .await
+}
+
+async fn art_json<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> Result<T, ArtError> {
+    let response = art_response(request).await?;
     if response.status().is_success() {
         return Ok(response.json().await?);
     }
@@ -490,6 +493,32 @@ mod tests {
     use std::sync::mpsc as sync;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn manifest_reports_the_cover_storage_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n{\"error\":\"Check display storage.\"}").await.unwrap();
+        });
+        let result = fetch_art(
+            &reqwest::Client::new(),
+            &origin,
+            ArtJob {
+                serial: 1,
+                generation: "a".into(),
+                request: ArtRequest::Manifest,
+            },
+        )
+        .await;
+        server.await.unwrap();
+        assert!(
+            matches!(result, Err(ArtError::Failed(message)) if message == "Check display storage.")
+        );
+    }
 
     #[tokio::test]
     async fn follows_the_selected_device_and_sends_playback_commands() {

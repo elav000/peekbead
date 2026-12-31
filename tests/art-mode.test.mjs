@@ -256,6 +256,19 @@ test('pinned_stays through playback, expiry and offline; denial and replacement 
   }
 });
 
+test('the grid and manual slideshow surface a cache storage error instead of empty guidance', async () => {
+  const error = 'Check display storage.';
+  const fetch = async () => Response.json({ error }, { status: 500 });
+  const frame = createArtMode({ fetch, render: () => assert.fail('storage failure cannot open a frame') });
+  frame.sync(snapshot(), true, true);
+  assert.equal(await frame.enterManual(), error);
+  const updates = [];
+  const picker = createArtPicker({ frame, fetch, show: value => updates.push(value) });
+  picker.sync(snapshot().artMode);
+  await picker.browse();
+  assert.deepEqual(updates.at(-1), { message: error });
+});
+
 test('cancel while loading a cached pin aborts its decode and never displays a late image', async () => {
   const image = Promise.withResolvers();
   const started = Promise.withResolvers();

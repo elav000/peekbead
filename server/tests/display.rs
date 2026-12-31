@@ -554,6 +554,8 @@ struct ArtServer {
     session: std::sync::Mutex<Value>,
     searches: std::sync::Mutex<Vec<Value>>,
     playback: AtomicUsize,
+    delay_poll: AtomicBool,
+    year_error: std::sync::Mutex<Option<StatusCode>>,
     searching: Notify,
     resume_search: Notify,
     requests: AtomicUsize,
@@ -625,12 +627,27 @@ async fn art_server(temp: &Path) -> (Arc<ArtServer>, String, JoinHandle<()>) {
     fake.play("first", "v1", false);
     let server = Router::new()
         .route("/Items", get(album_search))
-        .route("/Sessions/{*command}", post(|State(fake): State<Arc<ArtServer>>| async move {
+        .route("/Sessions/{*command}", post(|State(fake): State<Arc<ArtServer>>, path: axum::extract::Path<String>| async move {
             fake.playback.fetch_add(1, Ordering::Relaxed);
-            StatusCode::NO_CONTENT
+            match path.rsplit('/').next() {
+                Some("NextTrack") => StatusCode::FORBIDDEN,
+                Some("PlayPause") => StatusCode::UNAUTHORIZED,
+                _ => StatusCode::NO_CONTENT,
+            }
+        }))
+        .route("/Items/{id}", get(|State(fake): State<Arc<ArtServer>>| async move {
+            let error = *fake.year_error.lock().unwrap();
+            let Some(error) = error else { return StatusCode::NOT_FOUND };
+            fake.delayed.notify_one();
+            fake.release.notified().await;
+            error
         }))
         .route("/Sessions", get(|State(fake): State<Arc<ArtServer>>| async move {
             let data = fake.session.lock().unwrap().clone();
+            if fake.delay_poll.swap(false, Ordering::Relaxed) {
+                fake.delayed.notify_one();
+                fake.release.notified().await;
+            }
             match data.as_u64() {
                 Some(code) => Err(StatusCode::from_u16(code as u16).unwrap()),
                 None => Ok(Json(data)),
@@ -901,6 +918,30 @@ async fn art_mode_collection_discards_delayed_fetch_after_replacement() {
 }
 
 #[tokio::test]
+async fn art_mode_manifest_reports_an_unreadable_cache_index() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, _, upstream) = art_server(temp.path()).await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    assert!(cover_ids(&base).await.is_empty());
+    task.abort();
+    let directory = temp.path().to_owned();
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir(art_root(&directory).join("index.json"))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let (base, task) = kiosk(temp.path(), false).await;
+    let response = art_get(&base, "").await;
+    assert_eq!(response.status(), 500);
+    let message = response.json::<Value>().await.unwrap();
+    assert!(message["error"].as_str().unwrap().contains("storage"));
+    assert_eq!(art_get(&base, "?generation=stale").await.status(), 403);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn art_mode_manifest_omits_missing_last_file_without_restarting() {
     let temp = tempfile::tempdir().unwrap();
     let (_, _, upstream) = art_server(temp.path()).await;
@@ -997,6 +1038,103 @@ async fn art_mode_queues_distinct_plays_while_a_cover_is_delayed() {
         assert!(cover["played"].as_i64().unwrap() <= observed);
     }
     assert_eq!(fake.requests.load(Ordering::Relaxed), 3);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_mode_stale_sessions_success_cannot_undo_search_denial() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    fake.delay_poll.store(true, Ordering::Relaxed);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = websocket(&base).await;
+    let initial = snapshot(&mut socket, ART_WAIT, |_| true).await;
+    let generation = &initial["artMode"]["generation"];
+    view(&mut socket, json!("jellyfin")).await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    *fake.session.lock().unwrap() = json!(503);
+    let rejected = command(
+        &base,
+        "art-search",
+        json!({"query":"denied","generation":generation}),
+    )
+    .await;
+    assert_eq!(rejected.status(), 403);
+    let denied = snapshot(&mut socket, ART_WAIT, |s| {
+        s["artMode"]["available"] == false
+    })
+    .await;
+    fake.release.notify_one();
+    // The next fresh poll fails. The stale success must never restore access, even briefly.
+    let next = snapshot(&mut socket, ART_WAIT, |s| s["status"] != "connecting").await;
+    assert_eq!(next["artMode"], denied["artMode"]);
+    assert_eq!(next["status"], "unavailable");
+    assert_eq!(art_get(&base, "").await.status(), 403);
+    task.abort();
+    let (base, task) = kiosk(temp.path(), false).await;
+    assert_eq!(art_get(&base, "").await.status(), 403);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_mode_playback_401_blocks_cache_but_control_403_does_not() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    {
+        let mut session = fake.session.lock().unwrap();
+        session[0]["Id"] = json!("1".repeat(32));
+        session[0]["SupportsRemoteControl"] = json!(true);
+    }
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    let id = wait_for_cover(&base, "").await;
+    *fake.session.lock().unwrap() = json!(503);
+    for (action, status) in [("NextTrack", 200), ("PlayPause", 403)] {
+        let response = command(&base, "playback", json!({"id":"desk","command":action})).await;
+        assert_eq!(response.status(), 403);
+        assert_eq!(art_get(&base, &format!("/{id}")).await.status(), status);
+    }
+    snapshot(&mut socket, ART_WAIT, |s| {
+        s["artMode"]["available"] == false
+    })
+    .await;
+    task.abort();
+    let (base, task) = kiosk(temp.path(), false).await;
+    assert_eq!(art_get(&base, "").await.status(), 403);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_mode_album_year_401_blocks_cache_but_item_403_does_not() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    *fake.year_error.lock().unwrap() = Some(StatusCode::FORBIDDEN);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    let id = wait_for_cover(&base, "").await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    fake.release.notify_one();
+    let after = snapshot(&mut socket, ART_WAIT, |_| true).await;
+    assert_eq!(after["artMode"]["available"], true);
+    assert_eq!(cover_ids(&base).await, std::slice::from_ref(&id));
+    *fake.year_error.lock().unwrap() = Some(StatusCode::UNAUTHORIZED);
+    fake.play("second", "v2", true);
+    fake.session.lock().unwrap()[0]["NowPlayingItem"]["AlbumId"] = json!("3".repeat(32));
+    repoll(&mut socket, "ready").await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    *fake.session.lock().unwrap() = json!(503);
+    fake.release.notify_one();
+    snapshot(&mut socket, ART_WAIT, |s| {
+        s["artMode"]["available"] == false
+    })
+    .await;
+    assert_eq!(art_get(&base, &format!("/{id}")).await.status(), 403);
+    task.abort();
+    let (base, task) = kiosk(temp.path(), false).await;
+    assert_eq!(art_get(&base, "").await.status(), 403);
     task.abort();
     upstream.abort();
 }
@@ -1267,6 +1405,71 @@ async fn art_picker_can_pin_paused_current_and_live_art_401_blocks_the_cache() {
         s["artMode"]["available"] == false
     })
     .await;
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_picker_queued_collector_cannot_replace_newer_pin() {
+    pin_with_queued_play(false).await;
+}
+
+#[tokio::test]
+async fn art_picker_queued_collector_cannot_replace_cache_hit_pin() {
+    pin_with_queued_play(true).await;
+}
+
+async fn pin_with_queued_play(cached: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    fake.play("b", "v2", !cached);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    let original = if cached {
+        Some(wait_for_cover(&base, "").await)
+    } else {
+        None
+    };
+    fake.play("a", "delayed", false);
+    fake.session.lock().unwrap()[0]["NowPlayingItem"]["AlbumId"] = json!("3".repeat(32));
+    repoll(&mut socket, "ready").await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    fake.play("b", "v1", false);
+    repoll(&mut socket, "ready").await;
+    fake.play("b", "v2", true);
+    let state = repoll(&mut socket, "ready").await;
+    let pin = pin_art(&base, &state["artMode"]["generation"], "current").await;
+    assert_eq!(pin.status(), 200);
+    let pinned = pin.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    if let Some(original) = original {
+        assert_eq!(pinned, original);
+    }
+    // Queue a barrier so we know both A and the older B have been processed.
+    fake.play("c", "delayed", false);
+    fake.session.lock().unwrap()[0]["NowPlayingItem"]["AlbumId"] = json!("4".repeat(32));
+    repoll(&mut socket, "ready").await;
+    fake.release.notify_one();
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    assert_eq!(art_get(&base, &format!("/{pinned}")).await.status(), 200);
+    let ids = cover_ids(&base).await;
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&pinned));
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 3);
+    // A subsequent play of B can still refresh its artwork.
+    fake.play("b", "v3", false);
+    repoll(&mut socket, "ready").await;
+    fake.release.notify_one();
+    timeout(ART_WAIT, async {
+        while cover_ids(&base).await.contains(&pinned) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(cover_ids(&base).await.len(), 3);
     task.abort();
     upstream.abort();
 }
