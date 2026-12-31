@@ -3520,6 +3520,7 @@ dependencies = [
  "axum",
  "chrono",
  "futures-util",
+ "image",
  "reqwest",
  "serde",
  "serde_json",

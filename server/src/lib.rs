@@ -1,3 +1,4 @@
+mod art_cache;
 mod glance;
 mod jellyfin;
 mod jellyfin_screen;
