@@ -205,7 +205,11 @@ impl ArtCache {
     }
 
     pub fn ids(&self) -> Vec<String> {
-        self.covers.iter().map(|cover| cover.id.clone()).collect()
+        self.covers
+            .iter()
+            .filter(|cover| cover.present(&self.root))
+            .map(|cover| cover.id.clone())
+            .collect()
     }
 
     pub fn thumbnail(&self, id: &str) -> Option<Vec<u8>> {

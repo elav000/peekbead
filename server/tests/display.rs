@@ -878,7 +878,43 @@ async fn art_mode_collection_discards_delayed_fetch_after_replacement() {
     assert_eq!(art_get(&base, &format!("/{id}")).await.status(), 404);
     assert!(cover_ids(&base).await.is_empty());
     fake.release.notify_one();
-    wait_for_cover(&base, &id).await;
+    let replacement = wait_for_cover(&base, &id).await;
+    // A display can still be awaiting the new snapshot when it next requests artwork.
+    let stale = previous["artMode"]["generation"].as_str().unwrap();
+    let current = next["artMode"]["generation"].as_str().unwrap();
+    for path in [
+        String::new(),
+        format!("/{replacement}"),
+        format!("/{replacement}/thumbnail"),
+    ] {
+        for (generation, expected) in [(stale, 403), (current, 200)] {
+            let response = art_get(&base, &format!("{path}?generation={generation}")).await;
+            assert_eq!(
+                response.status(),
+                expected,
+                "{path} generation {generation}"
+            );
+        }
+    }
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_mode_manifest_omits_missing_last_file_without_restarting() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, _, upstream) = art_server(temp.path()).await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    let id = wait_for_cover(&base, "").await;
+    let root = art_root(temp.path());
+    std::fs::remove_file(root.join(format!("{id}.jpg"))).unwrap();
+    assert_eq!(art_get(&base, &format!("/{id}")).await.status(), 404);
+    assert!(cover_ids(&base).await.is_empty());
+    let index: Value =
+        serde_json::from_slice(&std::fs::read(root.join("index.json")).unwrap()).unwrap();
+    assert_eq!(index[0]["id"], id);
+    socket.close(None).await.unwrap();
     task.abort();
     upstream.abort();
 }

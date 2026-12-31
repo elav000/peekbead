@@ -8,7 +8,7 @@ use std::{
 
 use axum::{
     Json,
-    extract::{Path as RoutePath, State},
+    extract::{Path as RoutePath, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -292,8 +292,20 @@ async fn with_archive<T: Send + 'static>(
     app.model().art_mode.permits(generation).then_some(result)
 }
 
-pub async fn covers(State(app): State<App>) -> Response {
-    let generation = app.model().art_mode.generation().to_owned();
+#[derive(Deserialize)]
+pub struct CoverQuery {
+    generation: Option<String>,
+}
+
+impl CoverQuery {
+    fn expected(self, app: &App) -> String {
+        self.generation
+            .unwrap_or_else(|| app.model().art_mode.generation().to_owned())
+    }
+}
+
+pub async fn covers(State(app): State<App>, Query(query): Query<CoverQuery>) -> Response {
+    let generation = query.expected(&app);
     match with_archive(&app, &generation, |archive, _| {
         archive
             .cache
@@ -308,20 +320,29 @@ pub async fn covers(State(app): State<App>) -> Response {
     }
 }
 
-pub async fn cover(State(app): State<App>, RoutePath(id): RoutePath<String>) -> Response {
-    serve_cover(app, id, ArtCache::read).await
+pub async fn cover(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<String>,
+    Query(query): Query<CoverQuery>,
+) -> Response {
+    serve_cover(app, id, query, ArtCache::read).await
 }
 
-pub async fn thumbnail(State(app): State<App>, RoutePath(id): RoutePath<String>) -> Response {
-    serve_cover(app, id, ArtCache::thumbnail).await
+pub async fn thumbnail(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<String>,
+    Query(query): Query<CoverQuery>,
+) -> Response {
+    serve_cover(app, id, query, ArtCache::thumbnail).await
 }
 
 async fn serve_cover(
     app: App,
     id: String,
+    query: CoverQuery,
     read: fn(&ArtCache, &str) -> Option<Vec<u8>>,
 ) -> Response {
-    let generation = app.model().art_mode.generation().to_owned();
+    let generation = query.expected(&app);
     match with_archive(&app, &generation, move |archive, _| {
         read(archive.cache.as_ref()?, &id)
     })

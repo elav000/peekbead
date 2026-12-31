@@ -1,5 +1,9 @@
 const IDLE_MS = 5 * 60 * 1000;
-export const coversUrl = "/api/art-mode/covers";
+
+export function coversUrl(generation, id, thumbnail = false) {
+  const path = id ? `/${encodeURIComponent(id)}${thumbnail ? "/thumbnail" : ""}` : "";
+  return `/api/art-mode/covers${path}?generation=${encodeURIComponent(generation)}`;
+}
 
 export async function artRequest(fetch, url, signal, body) {
   const response = await fetch(url, {
@@ -66,7 +70,7 @@ export function createArtMode({ now = () => performance.now(), random = Math.ran
   async function load(run, id) {
     const { signal } = run.controller;
     try {
-      const response = await artRequest(fetch, `${coversUrl}/${encodeURIComponent(id)}`, signal);
+      const response = await artRequest(fetch, coversUrl(run.generation, id), signal);
       const blob = await response.blob();
       signal.throwIfAborted();
       const image = await decode(blob);
@@ -104,7 +108,7 @@ export function createArtMode({ now = () => performance.now(), random = Math.ran
     const { signal } = run.controller;
     run.busy = true;
     try {
-      const ids = pinnedId ? [pinnedId] : await (await artRequest(fetch, coversUrl, signal)).json();
+      const ids = pinnedId ? [pinnedId] : await (await artRequest(fetch, coversUrl(run.generation), signal)).json();
       signal.throwIfAborted();
       const present = new Set(ids);
       for (const id of run.broken) if (!present.has(id)) run.broken.delete(id);
@@ -143,7 +147,7 @@ export function createArtMode({ now = () => performance.now(), random = Math.ran
   function start(mode, pinnedId, signal) {
     exit();
     if (!connected || !settings?.available) return "Connect to Jellyfin to use Art Mode.";
-    const run = { mode, broken: new Set(), seen: new Set() };
+    const run = { mode, generation: settings.generation, broken: new Set(), seen: new Set() };
     session = run;
     signal?.addEventListener("abort", () => {
       if (session === run && !run.current) exit();

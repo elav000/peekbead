@@ -26,7 +26,7 @@ export function createArtPicker({ frame, show, fetch = globalThis.fetch }) {
     show({ message: action === "search" ? "Searching Jellyfin…" : "Loading covers…" });
     try {
       if (action === "browse") {
-        const ids = await (await artRequest(fetch, coversUrl, signal)).json();
+        const ids = await (await artRequest(fetch, coversUrl(generation), signal)).json();
         if (!signal.aborted) show({ ids, message: ids.length ? "" : "No saved covers. Play music or search Jellyfin by album title." });
         return;
       }
@@ -50,6 +50,7 @@ export function createArtPicker({ frame, show, fetch = globalThis.fetch }) {
   return {
     sync, cancel,
     browse: () => request("browse"),
+    thumbnailUrl: id => coversUrl(generation, id, true),
     search: query => request("search", query.trim()),
     pin: id => request("pin", id),
     display: id => request("display", id),
@@ -114,7 +115,7 @@ export function artPanels({ frame, openPanel }) {
       const img = element("img");
       img.alt = `Saved cover ${offset + index + 1}`;
       img.onerror = () => { button.disabled = true; img.alt = "Cover unavailable"; };
-      img.src = `${coversUrl}/${encodeURIComponent(id)}/thumbnail`;
+      img.src = picker.thumbnailUrl(id);
       button.append(img);
       button.onclick = () => picker.display(id);
       return button;

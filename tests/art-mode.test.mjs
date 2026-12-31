@@ -16,7 +16,7 @@ function display(ids = ['a'], decode = async () => ({ close() {} })) {
   const renders = [];
   const requests = [];
   const model = {
-    ids, renders, requests,
+    ids, renders, requests, generation: 'alpha',
     advance(ms) { time += ms; },
     get mode() { return renders.at(-1)?.mode ?? null; },
     get id() { return renders.at(-1)?.current?.id; },
@@ -25,9 +25,11 @@ function display(ids = ['a'], decode = async () => ({ close() {} })) {
     now: () => time, random: () => 0, render: state => renders.push(state), decode,
     async fetch(url) {
       requests.push(url);
-      if (model.deny) return new Response(null, { status: 403 });
-      if (url === '/api/art-mode/covers') return Response.json(model.ids);
-      const id = url.split('/').at(-1);
+      const { pathname, searchParams } = new URL(url, 'http://localhost');
+      const expected = searchParams.get('generation');
+      if (model.deny || (expected !== null && expected !== model.generation)) return new Response(null, { status: 403 });
+      if (pathname === '/api/art-mode/covers') return Response.json(model.ids);
+      const id = pathname.split('/').at(-1);
       if (!model.ids.includes(id)) return new Response(null, { status: 404 });
       return new Response(id);
     },
@@ -146,6 +148,35 @@ test('preloads a shuffled cycle without repeating across the boundary; refreshes
   d.deny = true;
   await d.tick(30000);
   assert.equal(d.mode, null);
+});
+
+test('a replacement manifest before its WebSocket snapshot cannot cross into the old slideshow', async () => {
+  const d = display(['old', 'preloaded']);
+  await d.frame.enterManual();
+  assert.equal(d.id, 'old');
+  d.ids = ['replacement'];
+  d.generation = 'beta';
+  await d.tick(30000);
+  assert.equal(d.mode, null);
+  assert.deepEqual(d.requests, [
+    '/api/art-mode/covers?generation=alpha',
+    '/api/art-mode/covers/old?generation=alpha',
+    '/api/art-mode/covers/preloaded?generation=alpha',
+    '/api/art-mode/covers?generation=alpha',
+  ]);
+  d.sync('idle', { artMode: { ...snapshot().artMode, generation: d.generation } });
+  await d.frame.enterManual('replacement');
+  assert.equal(d.id, 'replacement');
+  assert.equal(d.requests.at(-1), '/api/art-mode/covers/replacement?generation=beta');
+});
+
+test('picker scopes both the manifest and thumbnails to the opaque snapshot generation', async () => {
+  const urls = [];
+  const picker = createArtPicker({ show() {}, fetch: async url => { urls.push(url); return Response.json(['saved']); } });
+  picker.sync({ available: true, generation: 'scope +/&' });
+  await picker.browse();
+  assert.deepEqual(urls, ['/api/art-mode/covers?generation=scope%20%2B%2F%26']);
+  assert.equal(picker.thumbnailUrl('saved'), '/api/art-mode/covers/saved/thumbnail?generation=scope%20%2B%2F%26');
 });
 
 test('late image after exit, activity during auto entry or generation replacement cannot render', async () => {
