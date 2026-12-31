@@ -207,7 +207,7 @@ impl Archive {
         play: Option<Play>,
         observed: u64,
         days: u32,
-    ) -> Option<(Play, u64, Option<String>)> {
+    ) -> Option<(Play, u64, u64)> {
         let path = self.root.join("last-play.json");
         let Some(play) = play else {
             if self.last.take().is_some() {
@@ -233,8 +233,7 @@ impl Archive {
         if expired(played, days) || cache.touch(album, revision, played) {
             return None;
         }
-        let previous = cache.album_version(album).map(str::to_owned);
-        Some((play, played, previous))
+        Some((play, played, cache.version()))
     }
 }
 
@@ -443,13 +442,10 @@ pub async fn pin(app: &App, payload: &Value) -> ApiResult {
     };
     let selected = now();
     let lookup = artwork.clone();
-    let (cached, previous) = with_archive(app, generation, move |archive, _| {
+    let (cached, version) = with_archive(app, generation, move |archive, _| {
         let (album, revision) = cover_key(&lookup);
-        let cache = archive.cache.as_ref()?;
-        Some((
-            cache.cached_id(album, revision),
-            cache.album_version(album).map(str::to_owned),
-        ))
+        let cache = archive.cache.as_mut()?;
+        Some((cache.pin_cached(album, revision), cache.version()))
     })
     .await
     .ok_or_else(denied)?
@@ -464,10 +460,10 @@ pub async fn pin(app: &App, payload: &Value) -> ApiResult {
         let failed = || ApiError::upstream("Could not save the album cover.");
         let cache = archive.cache.as_mut().ok_or_else(failed)?;
         // Reuse a concurrent import, but never overwrite a different intervening revision.
-        if let Some(id) = cache.cached_id(album, revision) {
+        if let Some(id) = cache.pin_cached(album, revision) {
             return Ok(id);
         }
-        if cache.album_version(album) != previous.as_deref() {
+        if cache.superseded(album, version) {
             return Err(ApiError(
                 StatusCode::CONFLICT,
                 "The album cover changed. Try again.",
@@ -476,7 +472,7 @@ pub async fn pin(app: &App, payload: &Value) -> ApiResult {
         cache
             .store(album, revision, &bytes, selected)
             .map_err(|_| failed())?;
-        cache.cached_id(album, revision).ok_or_else(failed)
+        cache.pin_cached(album, revision).ok_or_else(failed)
     })
     .await
     .ok_or_else(denied)??;
@@ -497,7 +493,7 @@ async fn save_play(app: &App, observation: Observation) -> bool {
     let Some(pending) = pending else {
         return false;
     };
-    let Some((play, played, previous)) = pending else {
+    let Some((play, played, version)) = pending else {
         return true;
     };
     let result = connection.artwork(&app.client, &play.artwork).await;
@@ -510,7 +506,7 @@ async fn save_play(app: &App, observation: Observation) -> bool {
             || archive.cache.as_mut().is_some_and(|cache| {
                 // A superseded observation is handled, not a failed fetch to retry.
                 cache.touch(album, revision, played)
-                    || cache.album_version(album) != previous.as_deref()
+                    || cache.superseded(album, version)
                     || cache.store(album, revision, &bytes, played).is_ok()
             })
     })

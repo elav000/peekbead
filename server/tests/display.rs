@@ -1237,20 +1237,33 @@ async fn art_picker_can_pin_paused_current_and_live_art_401_blocks_the_cache() {
 
 #[tokio::test]
 async fn art_picker_pin_survives_a_concurrent_collector_download() {
-    pin_during_collection(None).await;
+    pin_during_collection(None, None).await;
 }
 
 #[tokio::test]
 async fn art_picker_late_collector_cannot_replace_newer_revision() {
-    pin_during_collection(Some("newer")).await;
+    pin_during_collection(None, Some("newer")).await;
 }
 
-async fn pin_during_collection(new_revision: Option<&str>) {
+#[tokio::test]
+async fn art_picker_late_collector_cannot_replace_cache_hit_pin() {
+    pin_during_collection(Some("cached"), Some("cached")).await;
+}
+
+async fn pin_during_collection(initial: Option<&str>, new_revision: Option<&str>) {
     let temp = tempfile::tempdir().unwrap();
     let (fake, _, upstream) = art_server(temp.path()).await;
-    fake.play("playing", "slow-first", false);
+    fake.play("playing", initial.unwrap_or("slow-first"), false);
     let (base, task) = kiosk(temp.path(), false).await;
     let mut socket = pin_desk(&base).await;
+    let cached = if initial.is_some() {
+        let cached = wait_for_cover(&base, "").await;
+        fake.play("playing", "delayed", false);
+        repoll(&mut socket, "ready").await;
+        Some(cached)
+    } else {
+        None
+    };
     timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
     if let Some(revision) = new_revision {
         // Pause so the collector cannot repair a stale write before we check the pin.
@@ -1262,9 +1275,14 @@ async fn pin_during_collection(new_revision: Option<&str>) {
         .json()
         .await
         .unwrap();
+    if let Some(cached) = cached {
+        assert_eq!(pinned["id"], cached);
+        assert_eq!(fake.requests.load(Ordering::Relaxed), 2);
+    }
     fake.release.notify_one();
-    // Reaching the next image request means the collector handled the late first response.
+    // A different album always starts a fetch once the collector has handled the late response.
     fake.play("next", "delayed", false);
+    fake.session.lock().unwrap()[0]["NowPlayingItem"]["AlbumId"] = json!("3".repeat(32));
     repoll(&mut socket, "ready").await;
     timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
     assert_pinned_cover(&base, &pinned).await;
@@ -1282,6 +1300,15 @@ async fn assert_pinned_cover(base: &str, pinned: &Value) {
 
 #[tokio::test]
 async fn art_picker_late_pin_cannot_replace_newer_revision() {
+    pin_during_download("newer").await;
+}
+
+#[tokio::test]
+async fn art_picker_late_pin_cannot_replace_cache_hit_pin() {
+    pin_during_download("original").await;
+}
+
+async fn pin_during_download(revision: &str) {
     let temp = tempfile::tempdir().unwrap();
     let (fake, _, upstream) = art_server(temp.path()).await;
     let (base, task) = kiosk(temp.path(), false).await;
@@ -1289,18 +1316,15 @@ async fn art_picker_late_pin_cannot_replace_newer_revision() {
     let state = snapshot(&mut socket, ART_WAIT, |_| true).await;
     let generation = &state["artMode"]["generation"];
     let original = search(&base, generation, "original").await;
-    assert_eq!(
-        pin_art(&base, generation, original[0]["id"].as_str().unwrap())
-            .await
-            .status(),
-        200
-    );
+    let original = pin_art(&base, generation, original[0]["id"].as_str().unwrap()).await;
+    assert_eq!(original.status(), 200);
+    let cached: Value = original.json().await.unwrap();
     let older = search(&base, generation, "delayed").await;
     let (late, pinned) = tokio::join!(
         pin_art(&base, generation, older[0]["id"].as_str().unwrap()),
         async {
             timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
-            let newer = search(&base, generation, "newer").await;
+            let newer = search(&base, generation, revision).await;
             let response = pin_art(&base, generation, newer[0]["id"].as_str().unwrap()).await;
             assert_eq!(response.status(), 200);
             let pinned: Value = response.json().await.unwrap();
@@ -1308,8 +1332,48 @@ async fn art_picker_late_pin_cannot_replace_newer_revision() {
             pinned
         }
     );
+    if revision == "original" {
+        assert_eq!(pinned, cached);
+        assert_eq!(fake.requests.load(Ordering::Relaxed), 2);
+    }
     assert_pinned_cover(&base, &pinned).await;
     assert_eq!(late.status(), 409);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_picker_eviction_does_not_supersede_a_pending_pin() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    let id = wait_for_cover(&base, "").await;
+    socket.close(None).await.unwrap();
+    task.abort();
+    let index = art_root(temp.path()).join("index.json");
+    let mut covers: Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    covers[0]["played"] = json!(chrono::Utc::now().timestamp() - 2 * 86_400);
+    std::fs::write(index, covers.to_string()).unwrap();
+
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = websocket(&base).await;
+    let state = snapshot(&mut socket, ART_WAIT, |_| true).await;
+    let generation = &state["artMode"]["generation"];
+    assert_eq!(cover_ids(&base).await, [id]);
+    let results = search(&base, generation, "delayed").await;
+    let (pin, ()) = tokio::join!(
+        pin_art(&base, generation, results[0]["id"].as_str().unwrap()),
+        async {
+            timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+            let prefs = json!({"automatic":false,"intervalSeconds":30,"maxAgeDays":1});
+            assert_eq!(command(&base, "art-mode", prefs).await.status(), 200);
+            assert!(cover_ids(&base).await.is_empty());
+            fake.release.notify_one();
+        }
+    );
+    assert_eq!(pin.status(), 200);
+    assert_pinned_cover(&base, &pin.json().await.unwrap()).await;
     task.abort();
     upstream.abort();
 }

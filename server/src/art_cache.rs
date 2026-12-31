@@ -21,6 +21,9 @@ struct Cover {
     album: String,
     revision: String,
     id: String,
+    // Only in-flight downloads need to observe imports and successful cache-hit pins.
+    #[serde(skip)]
+    selection: u64,
     played: u64,
     size: u64,
     digest: String,
@@ -45,6 +48,7 @@ pub struct ArtCache {
     root: PathBuf,
     days: u32,
     covers: Vec<Cover>,
+    version: u64,
 }
 
 impl ArtCache {
@@ -85,7 +89,12 @@ impl ArtCache {
         if covers.len() != count {
             settings::save(&index, &covers)?;
         }
-        let mut cache = Self { root, days, covers };
+        let mut cache = Self {
+            root,
+            days,
+            covers,
+            version: 0,
+        };
         cache.prune(now, days, MAX_BYTES);
         Ok(cache)
     }
@@ -102,6 +111,7 @@ impl ArtCache {
             album: album.to_owned(),
             revision: revision.to_owned(),
             id: Uuid::new_v4().simple().to_string(),
+            selection: self.version + 1,
             played,
             size: jpeg.len() as u64,
             digest: format!("{:x}", Sha256::digest(&jpeg)),
@@ -116,34 +126,43 @@ impl ArtCache {
             let _ = fs::remove_file(path);
             return Err(error);
         }
+        self.version += 1;
         Ok(())
     }
 
-    fn matching(&self, album: &str, revision: &str) -> Option<&Cover> {
-        let cover = self
+    fn matching(&self, album: &str, revision: &str) -> Option<usize> {
+        let index = self
             .covers
             .iter()
-            .find(|cover| cover.album == album && cover.revision == revision)?;
-        self.read(&cover.id)?;
-        Some(cover)
+            .position(|cover| cover.album == album && cover.revision == revision)?;
+        self.read(&self.covers[index].id)?;
+        Some(index)
     }
 
-    // Every replacement gets a new local ID, even when Jellyfin reuses an image tag.
-    pub fn album_version(&self, album: &str) -> Option<&str> {
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn superseded(&self, album: &str, since: u64) -> bool {
+        // Eviction is not a competing selection, nor is an import for another album.
         self.covers
             .iter()
-            .find(|cover| cover.album == album)
-            .map(|cover| cover.id.as_str())
+            .any(|cover| cover.album == album && cover.selection > since)
     }
 
-    pub fn cached_id(&self, album: &str, revision: &str) -> Option<String> {
-        Some(self.matching(album, revision)?.id.clone())
+    pub fn pin_cached(&mut self, album: &str, revision: &str) -> Option<String> {
+        let index = self.matching(album, revision)?;
+        self.version += 1;
+        let cover = &mut self.covers[index];
+        cover.selection = self.version;
+        Some(cover.id.clone())
     }
 
     pub fn touch(&mut self, album: &str, revision: &str, played: u64) -> bool {
-        let Some(cover) = self.matching(album, revision) else {
+        let Some(index) = self.matching(album, revision) else {
             return false;
         };
+        let cover = &self.covers[index];
         if played <= cover.played {
             return true;
         }
