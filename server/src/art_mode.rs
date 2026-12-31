@@ -18,10 +18,10 @@ use tokio::{task::spawn_blocking, time};
 use uuid::Uuid;
 
 use crate::{
-    ApiError, App,
+    ApiError, ApiResult, App,
     art_cache::{ArtCache, MAX_BYTES},
     jellyfin::{ArtworkError, Connection},
-    playback::Play,
+    playback::{Artwork, Play, cover_key},
     settings,
 };
 
@@ -58,6 +58,7 @@ pub struct ArtMode {
     prefs: ArtPreferences,
     access: Access,
     queue: VecDeque<Observation>,
+    offers: VecDeque<(String, Artwork)>,
 }
 
 impl ArtMode {
@@ -74,6 +75,7 @@ impl ArtMode {
                 prefs,
                 access,
                 queue: VecDeque::new(),
+                offers: VecDeque::new(),
             },
             archive,
         )
@@ -104,6 +106,14 @@ impl ArtMode {
         value
     }
 
+    pub fn generation(&self) -> &str {
+        &self.access.generation
+    }
+
+    fn permits(&self, generation: &str) -> bool {
+        self.access.available && self.generation() == generation
+    }
+
     pub fn authorize(&mut self, status: &str) -> Option<Access> {
         let available = match status {
             "ready" => true,
@@ -114,6 +124,11 @@ impl ArtMode {
             return None;
         }
         self.queue.clear();
+        if !available {
+            // Even a quick reauthorization must not revive a request started before denial.
+            self.access.generation = Uuid::new_v4().simple().to_string();
+            self.offers.clear();
+        }
         self.access.available = available;
         Some(self.access.clone())
     }
@@ -208,12 +223,8 @@ impl Archive {
             self.last = Some(last);
         }
         let played = self.last.as_ref()?.played;
-        if expired(played, days)
-            || self
-                .cache
-                .as_mut()?
-                .touch(play.album(), play.revision(), played)
-        {
+        let (album, revision) = cover_key(&play.artwork);
+        if expired(played, days) || self.cache.as_mut()?.touch(album, revision, played) {
             return None;
         }
         Some((play, played))
@@ -263,8 +274,7 @@ async fn with_archive<T: Send + 'static>(
         let mut archive = worker.archive.lock().expect("archive lock");
         let days = {
             let model = worker.model();
-            let access = &model.art_mode.access;
-            if !access.available || access.generation != expected {
+            if !model.art_mode.permits(&expected) {
                 return None;
             }
             model.art_mode.prefs.max_age_days
@@ -273,13 +283,11 @@ async fn with_archive<T: Send + 'static>(
     })
     .await
     .ok()??;
-    let model = app.model();
-    let access = &model.art_mode.access;
-    (access.available && access.generation == generation).then_some(result)
+    app.model().art_mode.permits(generation).then_some(result)
 }
 
 pub async fn covers(State(app): State<App>) -> Response {
-    let generation = app.model().art_mode.access.generation.clone();
+    let generation = app.model().art_mode.generation().to_owned();
     match with_archive(&app, &generation, |archive, _| {
         archive
             .cache
@@ -295,9 +303,21 @@ pub async fn covers(State(app): State<App>) -> Response {
 }
 
 pub async fn cover(State(app): State<App>, RoutePath(id): RoutePath<String>) -> Response {
-    let generation = app.model().art_mode.access.generation.clone();
+    serve_cover(app, id, ArtCache::read).await
+}
+
+pub async fn thumbnail(State(app): State<App>, RoutePath(id): RoutePath<String>) -> Response {
+    serve_cover(app, id, ArtCache::thumbnail).await
+}
+
+async fn serve_cover(
+    app: App,
+    id: String,
+    read: fn(&ArtCache, &str) -> Option<Vec<u8>>,
+) -> Response {
+    let generation = app.model().art_mode.generation().to_owned();
     match with_archive(&app, &generation, move |archive, _| {
-        archive.cache.as_ref()?.read(&id)
+        read(archive.cache.as_ref()?, &id)
     })
     .await
     {
@@ -305,6 +325,142 @@ pub async fn cover(State(app): State<App>, RoutePath(id): RoutePath<String>) -> 
         Some(None) => StatusCode::NOT_FOUND.into_response(),
         None => StatusCode::FORBIDDEN.into_response(),
     }
+}
+
+fn denied() -> ApiError {
+    ApiError(
+        StatusCode::FORBIDDEN,
+        "Art Mode is not available for this connection.",
+    )
+}
+
+pub async fn check_response<T>(
+    app: &App,
+    generation: &str,
+    result: Result<T, ArtworkError>,
+) -> Result<T, ApiError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(ArtworkError::Unavailable) => Err(ApiError::upstream(
+            "Could not retrieve artwork information from Jellyfin.",
+        )),
+        Err(ArtworkError::Unauthenticated) => {
+            let access = {
+                let mut model = app.model();
+                if model.art_mode.generation() != generation {
+                    return Err(denied());
+                }
+                model.art_mode.authorize("unauthenticated")
+            };
+            if let Some(access) = access {
+                persist_access(app.clone(), access).await;
+                app.publish();
+            }
+            Err(denied())
+        }
+    }
+}
+
+fn picker_connection(model: &crate::Model, generation: &str) -> Result<Arc<Connection>, ApiError> {
+    model
+        .jellyfin
+        .connection
+        .clone()
+        .filter(|_| model.art_mode.permits(generation))
+        .ok_or_else(denied)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Search<'a> {
+    query: &'a str,
+    generation: &'a str,
+}
+
+pub async fn search(app: &App, payload: &Value) -> ApiResult {
+    // Keep several pages of offers so a second display can search independently.
+    const MAX_OFFERS: usize = 160;
+    let Search { query, generation } =
+        Search::deserialize(payload).map_err(|_| "Expected a query and generation.")?;
+    let query = query.trim();
+    if !(1..=120).contains(&query.chars().count()) {
+        return Err("Enter a search of 1–120 characters.".into());
+    }
+    let connection = picker_connection(&app.model(), generation)?;
+    let result = connection.albums(&app.client, query).await;
+    let results = check_response(app, generation, result).await?;
+    let mut model = app.model();
+    if !model.art_mode.permits(generation) {
+        return Err(denied());
+    }
+    let offers = &mut model.art_mode.offers;
+    let mut albums = Vec::new();
+    for album in results {
+        let id = Uuid::new_v4().simple().to_string();
+        albums.push(json!({"id":id,"title":album.title,"artist":album.artist}));
+        if offers.len() == MAX_OFFERS {
+            offers.pop_front();
+        }
+        offers.push_back((id, album.artwork));
+    }
+    Ok(json!({"albums":albums}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pin<'a> {
+    id: &'a str,
+    generation: &'a str,
+}
+
+pub async fn pin(app: &App, payload: &Value) -> ApiResult {
+    let Pin { id, generation } =
+        Pin::deserialize(payload).map_err(|_| "Expected an album ID and generation.")?;
+    let (connection, artwork) = {
+        let model = app.model();
+        let connection = picker_connection(&model, generation)?;
+        let artwork = if id == "current" {
+            model.jellyfin.current_art().ok_or(ApiError(
+                StatusCode::CONFLICT,
+                "No current album is available.",
+            ))?
+        } else {
+            model
+                .art_mode
+                .offers
+                .iter()
+                .find_map(|(key, artwork)| (key == id).then_some(artwork))
+                .ok_or("Search again and choose a listed album.")?
+        };
+        (connection, artwork.clone())
+    };
+    let selected = now();
+    let lookup = artwork.clone();
+    let cached = with_archive(app, generation, move |archive, _| {
+        let (album, revision) = cover_key(&lookup);
+        archive.cache.as_ref()?.cached_id(album, revision)
+    })
+    .await
+    .ok_or_else(denied)?;
+    if let Some(id) = cached {
+        return Ok(json!({"id":id}));
+    }
+    let result = connection.artwork(&app.client, &artwork).await;
+    let (bytes, _) = check_response(app, generation, result).await?;
+    let id = with_archive(app, generation, move |archive, _| {
+        let (album, revision) = cover_key(&artwork);
+        let cache = archive.cache.as_mut()?;
+        // A concurrent pin or play may have saved this image during the fetch.
+        if let Some(id) = cache.cached_id(album, revision) {
+            return Some(id);
+        }
+        cache.store(album, revision, &bytes, selected).ok()?;
+        cache.cached_id(album, revision)
+    })
+    .await
+    .ok_or_else(denied)?
+    .ok_or(ApiError::upstream("Could not save the album cover."))?;
+    Ok(json!({"id":id}))
 }
 
 async fn save_play(app: &App, observation: Observation) -> bool {
@@ -324,30 +480,17 @@ async fn save_play(app: &App, observation: Observation) -> bool {
     let Some((play, played)) = pending else {
         return true;
     };
-    let bytes = match connection.artwork(&app.client, &play.artwork).await {
-        Ok((bytes, _)) => bytes,
-        Err(ArtworkError::Unavailable) => return false,
-        Err(ArtworkError::Unauthenticated) => {
-            let access = {
-                let mut model = app.model();
-                if model.art_mode.access.generation != generation {
-                    return false;
-                }
-                model.art_mode.authorize("unauthenticated")
-            };
-            if let Some(access) = access {
-                persist_access(app.clone(), access).await;
-                app.publish();
-            }
-            return false;
-        }
+    let result = connection.artwork(&app.client, &play.artwork).await;
+    let Ok((bytes, _)) = check_response(app, &generation, result).await else {
+        return false;
     };
     with_archive(app, &generation, move |archive, days| {
+        let (album, revision) = cover_key(&play.artwork);
         expired(played, days)
             || archive.cache.as_mut().is_some_and(|cache| {
-                cache
-                    .store(play.album(), play.revision(), &bytes, played)
-                    .is_ok()
+                // Preserve the local ID if a picker imported this cover during the fetch.
+                cache.touch(album, revision, played)
+                    || cache.store(album, revision, &bytes, played).is_ok()
             })
     })
     .await

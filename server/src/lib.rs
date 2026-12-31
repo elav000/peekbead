@@ -364,6 +364,8 @@ async fn commands(
                 | "jellyfin-updates"
                 | "services"
                 | "art-mode"
+                | "art-search"
+                | "art-pin"
                 | "clock-weather"
                 | "weather-search"
         )
@@ -400,6 +402,8 @@ async fn run_command(app: &App, command: &str, payload: &Value) -> ApiResult {
         "playback" => return jellyfin_screen::playback(app, payload).await,
         "weather-search" => return glance::search(&app.client, payload).await,
         "art-mode" => art_mode::change(app.clone(), payload.clone()).await?,
+        "art-search" => return art_mode::search(app, payload).await,
+        "art-pin" => return art_mode::pin(app, payload).await,
         "setup" => jellyfin_screen::setup(app, payload)?,
         "selection" => {
             let mut model = app.model();
@@ -482,6 +486,10 @@ fn router(app: App) -> Router {
         .route("/api/artwork/{key}", get(artwork))
         .route("/api/art-mode/covers", get(art_mode::covers))
         .route("/api/art-mode/covers/{id}", get(art_mode::cover))
+        .route(
+            "/api/art-mode/covers/{id}/thumbnail",
+            get(art_mode::thumbnail),
+        )
         .route("/ws", get(stream))
         .layer(axum::extract::DefaultBodyLimit::max(8192))
         .layer(middleware::from_fn(perimeter))

@@ -97,7 +97,7 @@ impl ArtCache {
         bytes: &[u8],
         played: u64,
     ) -> io::Result<()> {
-        let jpeg = encode_cover(bytes)?;
+        let jpeg = encode_cover(bytes, 800)?;
         let cover = Cover {
             album: album.to_owned(),
             revision: revision.to_owned(),
@@ -119,17 +119,23 @@ impl ArtCache {
         Ok(())
     }
 
-    pub fn touch(&mut self, album: &str, revision: &str, played: u64) -> bool {
-        let Some(cover) = self
+    fn matching(&self, album: &str, revision: &str) -> Option<&Cover> {
+        let cover = self
             .covers
             .iter()
-            .find(|cover| cover.album == album && cover.revision == revision)
-        else {
+            .find(|cover| cover.album == album && cover.revision == revision)?;
+        self.read(&cover.id)?;
+        Some(cover)
+    }
+
+    pub fn cached_id(&self, album: &str, revision: &str) -> Option<String> {
+        Some(self.matching(album, revision)?.id.clone())
+    }
+
+    pub fn touch(&mut self, album: &str, revision: &str, played: u64) -> bool {
+        let Some(cover) = self.matching(album, revision) else {
             return false;
         };
-        if self.read(&cover.id).is_none() {
-            return false;
-        }
         if played <= cover.played {
             return true;
         }
@@ -175,6 +181,10 @@ impl ArtCache {
         self.covers.iter().map(|cover| cover.id.clone()).collect()
     }
 
+    pub fn thumbnail(&self, id: &str) -> Option<Vec<u8>> {
+        encode_cover(&self.read(id)?, 160).ok()
+    }
+
     pub fn read(&self, id: &str) -> Option<Vec<u8>> {
         let cover = self.covers.iter().find(|cover| cover.id == id)?;
         if !cover.present(&self.root) {
@@ -202,7 +212,7 @@ fn retained_count(covers: &[Cover], now: u64, days: u32, limit: u64) -> usize {
         .count()
 }
 
-fn encode_cover(bytes: &[u8]) -> io::Result<Vec<u8>> {
+fn encode_cover(bytes: &[u8], side: u32) -> io::Result<Vec<u8>> {
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -213,8 +223,8 @@ fn encode_cover(bytes: &[u8]) -> io::Result<Vec<u8>> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     reader.limits(limits);
     let mut image = reader.decode().map_err(io::Error::other)?;
-    if image.width() > 800 || image.height() > 800 {
-        image = image.resize(800, 800, FilterType::Triangle);
+    if image.width() > side || image.height() > side {
+        image = image.resize(side, side, FilterType::Triangle);
     }
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, 90)

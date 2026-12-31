@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    playback::Artwork,
+    playback::{self, Artwork},
     settings::{http_url, rows, text},
 };
 
@@ -15,7 +15,57 @@ const AUTH_ERROR: &str =
     "Could not start or complete Quick Connect. Check the Jellyfin URL and network.";
 const PERMISSIONS_ERROR: &str =
     "Could not verify the account’s permissions with Jellyfin. Try a new code.";
-const MAX_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ART_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+async fn art_bytes(mut response: reqwest::Response) -> Option<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_ART_RESPONSE_BYTES as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > MAX_ART_RESPONSE_BYTES {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+pub struct Album {
+    pub artwork: Artwork,
+    pub title: String,
+    pub artist: String,
+}
+
+impl Album {
+    fn parse(item: &Value) -> Option<Self> {
+        let title = text(&item["Name"]);
+        let tag = text(&item["ImageTags"]["Primary"]);
+        if item["Type"] != "MusicAlbum" || title.is_empty() || tag.is_empty() || tag.len() > 128 {
+            return None;
+        }
+        let id = playback::id(&item["Id"])?;
+        let mut artist = text(&item["AlbumArtist"]).to_owned();
+        if artist.is_empty() {
+            artist = rows(&item["AlbumArtists"])
+                .map(|row| text(&row["Name"]))
+                .filter(|name| !name.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+        }
+        if artist.is_empty() {
+            artist = text(&item["Artists"][0]).to_owned();
+        }
+        Some(Self {
+            artwork: vec![(id, Some(tag.to_owned()))],
+            title: title.to_owned(),
+            artist,
+        })
+    }
+}
 
 pub enum ArtworkError {
     Unauthenticated,
@@ -138,6 +188,36 @@ impl Connection {
         }
     }
 
+    pub async fn albums(&self, client: &Client, query: &str) -> Result<Vec<Album>, ArtworkError> {
+        let response = self
+            .request(client, reqwest::Method::GET, "Items")
+            .query(&[
+                ("userId", self.user_id.as_str()),
+                ("searchTerm", query),
+                ("includeItemTypes", "MusicAlbum"),
+                ("recursive", "true"),
+                ("imageTypes", "Primary"),
+                ("enableImageTypes", "Primary"),
+                ("limit", "40"),
+            ])
+            .send()
+            .await
+            .map_err(|_| ArtworkError::Unavailable)?;
+        match response.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                return Err(ArtworkError::Unauthenticated);
+            }
+            StatusCode::OK => {}
+            _ => return Err(ArtworkError::Unavailable),
+        }
+        let data = art_bytes(response).await.ok_or(ArtworkError::Unavailable)?;
+        let result: Value = serde_json::from_slice(&data).map_err(|_| ArtworkError::Unavailable)?;
+        let items = result["Items"]
+            .as_array()
+            .ok_or(ArtworkError::Unavailable)?;
+        Ok(items.iter().filter_map(Album::parse).take(40).collect())
+    }
+
     pub async fn artwork(
         &self,
         client: &Client,
@@ -155,7 +235,7 @@ impl Connection {
             if let Some(tag) = tag {
                 request = request.query(&[("tag", tag)]);
             }
-            let Ok(mut response) = request.send().await else {
+            let Ok(response) = request.send().await else {
                 continue;
             };
             // A 403 can be specific to this item. A 401 rejects the credentials themselves.
@@ -176,21 +256,11 @@ impl Connection {
                     media.as_str(),
                     "image/jpeg" | "image/png" | "image/webp" | "image/gif"
                 )
-                || response
-                    .content_length()
-                    .is_some_and(|length| length > MAX_ARTWORK_BYTES as u64)
             {
                 continue;
             }
-            let mut data = Vec::new();
-            loop {
-                match response.chunk().await {
-                    Ok(Some(chunk)) if data.len() + chunk.len() <= MAX_ARTWORK_BYTES => {
-                        data.extend_from_slice(&chunk)
-                    }
-                    Ok(None) if !data.is_empty() => return Ok((data, media)),
-                    _ => break,
-                }
+            if let Some(data) = art_bytes(response).await {
+                return Ok((data, media));
             }
         }
         Err(ArtworkError::Unavailable)

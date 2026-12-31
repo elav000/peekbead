@@ -552,6 +552,10 @@ async fn art_mode_preferences() {
 #[derive(Default)]
 struct ArtServer {
     session: std::sync::Mutex<Value>,
+    searches: std::sync::Mutex<Vec<Value>>,
+    playback: AtomicUsize,
+    searching: Notify,
+    resume_search: Notify,
     requests: AtomicUsize,
     fail_first: AtomicBool,
     delayed: Notify,
@@ -569,12 +573,62 @@ impl ArtServer {
     }
 }
 
+const PICKER_ALBUM: &str = "22222222222222222222222222222222";
+
+async fn album_search(
+    State(fake): State<Arc<ArtServer>>,
+    headers: HeaderMap,
+    Query(query): Query<Value>,
+) -> Result<Json<Value>, StatusCode> {
+    assert!(
+        headers["authorization"]
+            .to_str()
+            .unwrap()
+            .contains("Token=\"test-token\"")
+    );
+    fake.searches.lock().unwrap().push(query.clone());
+    let term = query["searchTerm"].as_str().unwrap();
+    match term {
+        "denied" => return Err(StatusCode::UNAUTHORIZED),
+        "offline" => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        "wait" => {
+            fake.searching.notify_one();
+            fake.resume_search.notified().await;
+        }
+        _ => {}
+    }
+    let album = json!({"Type":"MusicAlbum", "Id":PICKER_ALBUM, "Name":"Piano & Strings",
+        "AlbumArtist":"Quartet", "ImageTags":{"Primary":term}});
+    if term.chars().count() == 120 {
+        let items: Vec<_> = (1..=45)
+            .map(|i| {
+                let mut row = album.clone();
+                row["Id"] = json!(format!("{i:032x}"));
+                row["ImageTags"]["Primary"] = json!("cover");
+                row
+            })
+            .collect();
+        return Ok(Json(json!({"Items":items})));
+    }
+    Ok(Json(json!({"Items":[
+        {"Type":"Audio", "Id":"33333333333333333333333333333333", "Name":"Track", "ImageTags":{"Primary":"track"}},
+        {"Type":"MusicAlbum", "Id":"44444444444444444444444444444444", "Name":"No cover"},
+        {"Type":"MusicAlbum", "Id":"../Sessions", "Name":"Invalid", "ImageTags":{"Primary":"unsafe"}},
+        album
+    ]})))
+}
+
 async fn art_server(temp: &Path) -> (Arc<ArtServer>, String, JoinHandle<()>) {
     let upstream = listener().await;
     let url = format!("http://{}", upstream.local_addr().unwrap());
     let fake = Arc::new(ArtServer::default());
     fake.play("first", "v1", false);
     let server = Router::new()
+        .route("/Items", get(album_search))
+        .route("/Sessions/{*command}", post(|State(fake): State<Arc<ArtServer>>| async move {
+            fake.playback.fetch_add(1, Ordering::Relaxed);
+            StatusCode::NO_CONTENT
+        }))
         .route("/Sessions", get(|State(fake): State<Arc<ArtServer>>| async move {
             let data = fake.session.lock().unwrap().clone();
             match data.as_u64() {
@@ -583,7 +637,7 @@ async fn art_server(temp: &Path) -> (Arc<ArtServer>, String, JoinHandle<()>) {
             }
         }))
         .route("/Items/{id}/Images/Primary", get(|State(fake): State<Arc<ArtServer>>, Query(query): Query<Value>| async move {
-            fake.requests.fetch_add(1, Ordering::Relaxed);
+            let request = fake.requests.fetch_add(1, Ordering::Relaxed);
             if fake.fail_first.swap(false, Ordering::Relaxed) {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
@@ -594,7 +648,7 @@ async fn art_server(temp: &Path) -> (Arc<ArtServer>, String, JoinHandle<()>) {
             if query["tag"].is_null() {
                 return Err(StatusCode::FORBIDDEN);
             }
-            if query["tag"] == "delayed" {
+            if query["tag"] == "delayed" || (query["tag"] == "slow-first" && request == 0) {
                 fake.delayed.notify_one();
                 fake.release.notified().await;
             }
@@ -969,5 +1023,286 @@ async fn art_mode_narrowing_session_visibility_replaces_the_scope() {
         assert!(!old_root.exists());
         task.abort();
     }
+    upstream.abort();
+}
+
+async fn search(base: &str, generation: &Value, query: &str) -> Vec<Value> {
+    let response = command(
+        base,
+        "art-search",
+        json!({"query":query,"generation":generation}),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let mut data = response.json::<Value>().await.unwrap();
+    serde_json::from_value(data["albums"].take()).unwrap()
+}
+
+async fn pin_art(base: &str, generation: &Value, id: &str) -> reqwest::Response {
+    command(base, "art-pin", json!({"id":id,"generation":generation})).await
+}
+
+#[tokio::test]
+async fn art_picker_scopes_search_and_only_imports_selected_albums_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = websocket(&base).await;
+    let state = snapshot(&mut socket, ART_WAIT, |_| true).await;
+    let generation = &state["artMode"]["generation"];
+    for invalid in [json!(" \n"), json!("x".repeat(121)), json!(23)] {
+        assert_eq!(
+            command(
+                &base,
+                "art-search",
+                json!({"query":invalid, "generation":generation})
+            )
+            .await
+            .status(),
+            400
+        );
+    }
+    assert_eq!(
+        command(
+            &base,
+            "art-search",
+            json!({"query":"a", "generation":generation, "token":"arbitrary"})
+        )
+        .await
+        .status(),
+        400
+    );
+    assert_eq!(
+        command(
+            &base,
+            "art-search",
+            json!({"query":"a", "generation":"stale"})
+        )
+        .await
+        .status(),
+        403
+    );
+    assert!(fake.searches.lock().unwrap().is_empty());
+    let albums = search(&base, generation, "  piano & strings  ").await;
+    assert_eq!(albums.len(), 1);
+    let offered = albums[0]["id"].as_str().unwrap();
+    assert_eq!(
+        albums[0],
+        json!({"id":offered,"title":"Piano & Strings","artist":"Quartet"})
+    );
+    assert_ne!(offered, PICKER_ALBUM);
+    assert!(!offered.contains("test-token"));
+    {
+        let searches = fake.searches.lock().unwrap();
+        assert_eq!(searches.len(), 1);
+        assert_eq!(searches[0]["userId"], "listener");
+        assert_eq!(searches[0]["includeItemTypes"], "MusicAlbum");
+        assert_eq!(searches[0]["recursive"], "true");
+        assert_eq!(searches[0]["searchTerm"], "piano & strings");
+        assert_eq!(searches[0]["limit"], "40");
+    }
+    for unoffered in [
+        PICKER_ALBUM,
+        "33333333333333333333333333333333",
+        "../connection.json",
+        "http://example.test/art",
+    ] {
+        assert_eq!(pin_art(&base, generation, unoffered).await.status(), 400);
+    }
+    assert_eq!(pin_art(&base, &json!("old"), offered).await.status(), 403);
+    assert_eq!(pin_art(&base, generation, "current").await.status(), 409);
+    let ids = cover_ids(&base).await;
+    assert!(ids.is_empty());
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 0);
+    let first: Value = pin_art(&base, generation, offered)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let index = art_root(temp.path()).join("index.json");
+    let initial = played(&index);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let second: Value = pin_art(&base, generation, offered)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let ids = cover_ids(&base).await;
+    assert_eq!(ids.len(), 1);
+    assert_eq!(first, json!({"id":ids[0]}));
+    assert_eq!(first, second);
+    assert_ne!(ids[0], offered);
+    assert!(!art_root(temp.path()).join("last-play.json").exists());
+    upstream.abort();
+    let response = art_get(&base, &format!("/{}/thumbnail", ids[0])).await;
+    assert_eq!(response.headers()["content-type"], "image/jpeg");
+    let bytes = response.bytes().await.unwrap();
+    assert_eq!(
+        image::guess_format(&bytes).unwrap(),
+        image::ImageFormat::Jpeg
+    );
+    let thumb = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((thumb.width(), thumb.height()), (160, 160));
+    assert_eq!(art_get(&base, "/unknown/thumbnail").await.status(), 404);
+    assert_eq!(played(&index), initial);
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.playback.load(Ordering::Relaxed), 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn art_picker_limits_results_and_invalidates_offers_on_denial() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = websocket(&base).await;
+    let state = snapshot(&mut socket, ART_WAIT, |_| true).await;
+    let generation = &state["artMode"]["generation"];
+    let albums = search(&base, generation, &"é".repeat(120)).await;
+    assert_eq!(albums.len(), 40);
+    let offered = albums[0]["id"].as_str().unwrap();
+    for (query, status) in [("offline", 502), ("denied", 403), ("blocked", 403)] {
+        assert_eq!(
+            command(
+                &base,
+                "art-search",
+                json!({"query":query,"generation":generation})
+            )
+            .await
+            .status(),
+            status
+        );
+    }
+    assert_eq!(fake.searches.lock().unwrap().len(), 3);
+    assert_eq!(pin_art(&base, generation, offered).await.status(), 403);
+    assert_eq!(art_get(&base, "/unknown/thumbnail").await.status(), 403);
+    let denied = snapshot(&mut socket, ART_WAIT, |s| {
+        s["artMode"]["available"] == false
+    })
+    .await;
+    assert_ne!(denied["artMode"]["generation"], *generation);
+    view(&mut socket, json!("jellyfin")).await;
+    let ready = snapshot(&mut socket, ART_WAIT, |s| s["status"] == "ready").await;
+    let generation = &ready["artMode"]["generation"];
+    assert_eq!(denied["artMode"]["generation"], *generation);
+    assert_eq!(pin_art(&base, generation, offered).await.status(), 400);
+    let albums = search(&base, generation, "unauthorized").await;
+    assert_eq!(
+        pin_art(&base, generation, albums[0]["id"].as_str().unwrap())
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(art_get(&base, "").await.status(), 403);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_picker_can_pin_paused_current_and_live_art_401_blocks_the_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    fake.play("paused", "v1", true);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    let state = repoll(&mut socket, "ready").await;
+    let generation = &state["artMode"]["generation"];
+    assert!(cover_ids(&base).await.is_empty());
+    let pinned: Value = pin_art(&base, generation, "current")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pinned, json!({"id":cover_ids(&base).await[0]}));
+    assert_eq!(fake.playback.load(Ordering::Relaxed), 0);
+    let live = |s: &Value| {
+        format!(
+            "{base}{}",
+            s["devices"][0]["playback"]["artworkUrl"].as_str().unwrap()
+        )
+    };
+    fake.play("paused", "unauthorized", true);
+    let next = repoll(&mut socket, "ready").await;
+    assert_eq!(reqwest::get(live(&state)).await.unwrap().status(), 404);
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 1);
+    assert_eq!(reqwest::get(live(&next)).await.unwrap().status(), 404);
+    assert_eq!(art_get(&base, "").await.status(), 403);
+    snapshot(&mut socket, ART_WAIT, |s| {
+        s["artMode"]["available"] == false
+    })
+    .await;
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_picker_pin_survives_a_concurrent_collector_download() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    fake.play("playing", "slow-first", false);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    let state = repoll(&mut socket, "ready").await;
+    let pinned: Value = pin_art(&base, &state["artMode"]["generation"], "current")
+        .await
+        .json()
+        .await
+        .unwrap();
+    fake.release.notify_one();
+    // Reaching the next image request means the collector handled the late first response.
+    fake.play("next", "delayed", false);
+    repoll(&mut socket, "ready").await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    assert_eq!(pinned, json!({"id":cover_ids(&base).await[0]}));
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_picker_discards_in_flight_search_and_pin_on_connection_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, url, upstream) = art_server(temp.path()).await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = websocket(&base).await;
+    let state = snapshot(&mut socket, ART_WAIT, |_| true).await;
+    let generation = &state["artMode"]["generation"];
+    let albums = search(&base, generation, "delayed").await;
+    let offered = albums[0]["id"].as_str().unwrap();
+    let (search, pin, next) = tokio::join!(
+        command(
+            &base,
+            "art-search",
+            json!({"query":"wait","generation":generation})
+        ),
+        pin_art(&base, generation, offered),
+        async {
+            timeout(ART_WAIT, fake.searching.notified()).await.unwrap();
+            timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+            assert_eq!(
+                command(&base, "setup", json!({"action":"start", "url":url}))
+                    .await
+                    .status(),
+                200
+            );
+            let next = snapshot(&mut socket, Duration::from_secs(5), |s| {
+                s["setup"]["state"] == "done"
+            })
+            .await;
+            fake.resume_search.notify_one();
+            fake.release.notify_one();
+            next
+        }
+    );
+    assert_eq!(search.status(), 403);
+    assert_eq!(pin.status(), 403);
+    assert_eq!(
+        pin_art(&base, &next["artMode"]["generation"], offered)
+            .await
+            .status(),
+        400
+    );
+    assert!(cover_ids(&base).await.is_empty());
+    task.abort();
     upstream.abort();
 }

@@ -19,22 +19,17 @@ pub struct Play {
     pub artwork: Artwork,
 }
 
-impl Play {
-    // Album first, otherwise the item's own image. A fallback track ID changes between
-    // songs and is not itself evidence of a revised album cover.
-    pub fn album(&self) -> &str {
-        &self.artwork[0].0
-    }
-
-    pub fn revision(&self) -> &str {
-        self.artwork
-            .iter()
-            .find_map(|(_, tag)| tag.as_deref())
-            .unwrap_or_default()
-    }
+// Album first, otherwise the item's own image. A fallback track ID changes between
+// songs and is not itself evidence of a revised album cover.
+pub fn cover_key(artwork: &Artwork) -> (&str, &str) {
+    let revision = artwork
+        .iter()
+        .find_map(|(_, tag)| tag.as_deref())
+        .unwrap_or_default();
+    (&artwork[0].0, revision)
 }
 
-fn id(value: &Value) -> Option<String> {
+pub fn id(value: &Value) -> Option<String> {
     Uuid::parse_str(value.as_str()?)
         .ok()
         .filter(|id| !id.is_nil())
@@ -453,6 +448,13 @@ impl Devices {
     pub fn artwork(&self) -> Option<&Artwork> {
         let refs = &self.selected()?.artwork;
         (!refs.is_empty()).then_some(refs)
+    }
+
+    pub fn current_art(&self) -> Option<&Artwork> {
+        match self.selected()?.state {
+            "playing" | "paused" => self.artwork(),
+            _ => None,
+        }
     }
 
     pub fn playing_art(&self) -> Option<Play> {

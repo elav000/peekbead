@@ -141,6 +141,14 @@ impl Jellyfin {
         Some((self.active()?.clone(), self.devices.playing_art()))
     }
 
+    pub fn current_art(&self) -> Option<&Artwork> {
+        if self.status != "ready" {
+            return None;
+        }
+        self.active()?;
+        self.devices.current_art()
+    }
+
     fn artwork(&self) -> Option<(String, &Artwork)> {
         if self.status != "ready" {
             return None;
@@ -258,18 +266,25 @@ fn digest(bytes: &[u8], length: usize) -> String {
 
 pub async fn artwork(app: &App, key: &str) -> Option<(Vec<u8>, String)> {
     let mut lifecycle = app.jellyfin_changed.subscribe();
-    let (connection, refs) = {
+    let (connection, refs, generation) = {
         let model = app.model();
         let (current_key, refs) = model.jellyfin.artwork()?;
         if key != current_key {
             return None;
         }
-        (model.jellyfin.active()?.clone(), refs.clone())
+        (
+            model.jellyfin.active()?.clone(),
+            refs.clone(),
+            model.art_mode.generation().to_owned(),
+        )
     };
     let result = tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(8), connection.artwork(&app.client, &refs)) => result.ok().and_then(Result::ok),
-        _ = lifecycle.changed() => None,
+        result = tokio::time::timeout(Duration::from_secs(8), connection.artwork(&app.client, &refs)) => result.ok()?,
+        _ = lifecycle.changed() => return None,
     };
+    let result = art_mode::check_response(app, &generation, result)
+        .await
+        .ok();
     let model = app.model();
     if model.jellyfin.same_connection(&connection)
         && model
