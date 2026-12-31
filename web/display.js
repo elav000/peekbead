@@ -2,8 +2,13 @@ import { $, element, text, status, renderList, requestCommand } from "./ui.js";
 
 import { createJellyfin } from "./jellyfin-screen.js";
 import { createServices } from "./services-screen.js";
+import { artRenderer, createArtMode } from "./art-mode.js";
+import { artPanels } from "./art-picker.js";
 
 const dialog = $("#panel");
+const artOverlay = $("#art-frame");
+const frame = createArtMode({ render: artRenderer(artOverlay, closePanel) });
+const picker = artPanels({ frame, openPanel });
 const header = $(".top");
 const headerButtons = $(".header-buttons");
 const displayMenu = $("#display-menu");
@@ -17,6 +22,8 @@ const modulePanels = builtInScreens.map((screen) => screen.panels);
 const panels = Object.assign({
   modules: { title: "Modules", section: "#module-panel", render: renderModulePicker },
   settings: { title: "Display settings", section: "#settings-panel" },
+  ...picker.panels,
+  artSettings: { title: "Art Mode", section: "#art-settings-panel", parent: "settings", open: openArtSettings },
   theme: { title: "Theme", section: "#theme-panel", parent: "settings", render: renderThemes },
   glance: { title: "Clock & weather", section: "#glance-panel", parent: "settings", open: openGlance, close: closeGlance, render: renderWeatherSettings },
 }, ...modulePanels);
@@ -60,16 +67,30 @@ function openPanel(name) {
   $("#panel-error").hidden = true;
   open?.();
   if (!dialog.open) dialog.showModal();
+  syncArt();
   dialog.scrollTop = 0;
   renderPanel();
   const previousRow = panels[previous]?.parent === name && $(`[data-panel="${previous}"]`);
-  (previousRow || $("#panel-title")).focus();
+  (name === "artSearch" ? $("#art-query") : previousRow || $("#panel-title")).focus();
   updateClock();
 }
 
 function backPanel() {
   const parent = panels[panel]?.parent;
   if (parent) openPanel(parent);
+}
+
+function syncArt() {
+  const eligible = pageActive && currentModule === "jellyfin" && !dialog.open && displayMenu.hidden;
+  frame.sync(snapshot, eligible, online);
+  picker.sync(online ? snapshot.artMode : null);
+}
+
+function openArtSettings() {
+  const prefs = snapshot?.artMode;
+  $("#art-auto").checked = prefs?.automatic ?? false;
+  $("#art-interval").value = prefs?.intervalSeconds ?? 30;
+  $("#art-age").value = prefs?.maxAgeDays ?? 90;
 }
 
 function openGlance() {
@@ -137,6 +158,7 @@ function renderWeather() {
 function setDisplayMenu(open) {
   displayMenu.hidden = !open;
   menuButton.setAttribute("aria-expanded", String(open));
+  syncArt();
 }
 
 function hideHeader() {
@@ -194,6 +216,7 @@ function renderScreen() {
   }
   active.render();
   updateHeaderMode();
+  syncArt();
 }
 
 function renderWeatherSettings() {
@@ -244,16 +267,17 @@ function renderPanel() {
 }
 
 function renderModulePicker() {
-  renderList($("#module-panel"), Object.keys(modules), (key) => {
-    const { name, summary } = modules[key];
+  renderList($("#module-panel"), [...Object.keys(modules), "art"], (key) => {
+    const { name, summary } = key === "art" ? { name: "Art Mode", summary: "Slideshow or pin an album cover" } : modules[key];
     const button = element("button");
     button.type = "button";
     button.setAttribute("aria-pressed", String(currentModule === key));
     button.append(element("strong", name), element("small", summary));
     button.onclick = () => {
+      if (key === "art") return openPanel("art");
       currentModule = key;
       localStorage.setItem("display-module", key);
-      dialog.close();
+      closePanel();
       renderScreen();
     };
     return button;
@@ -344,6 +368,8 @@ function connect() {
 function setPageActive(active) {
   if (pageActive === active) return;
   pageActive = active;
+  if (!active) online = false;
+  syncArt();
   visibleModule?.setActive?.(active);
   if (active) {
     connect();
@@ -358,6 +384,26 @@ function setPageActive(active) {
 document.addEventListener("visibilitychange", () => setPageActive(!document.hidden));
 window.addEventListener("pagehide", () => setPageActive(false));
 window.addEventListener("pageshow", () => setPageActive(!document.hidden));
+
+function artInput(event) {
+  if (!artOverlay.open) {
+    frame.activity();
+    return;
+  }
+  event.stopImmediatePropagation();
+  if (event.type === "click" || event.key === "Escape") {
+    event.preventDefault();
+    frame.exit();
+    revealHeader();
+  }
+}
+for (const type of ["pointerdown", "pointermove", "click", "keydown", "wheel"]) {
+  document.addEventListener(type, artInput, true);
+}
+artOverlay.addEventListener("cancel", event => {
+  event.preventDefault();
+  frame.exit();
+});
 
 $("#modules-button").onclick = () => openPanel("modules");
 $("#settings-button").onclick = () => openPanel("settings");
@@ -383,7 +429,11 @@ document.addEventListener("fullscreenchange", updateFullscreen);
 updateFullscreen();
 $("#weather-button").onclick = () => openPanel("glance");
 $("#back-panel").onclick = backPanel;
-$("#close-panel").onclick = () => dialog.close();
+$("#close-panel").onclick = closePanel;
+dialog.addEventListener("cancel", event => {
+  event.preventDefault();
+  closePanel();
+});
 for (const button of dialog.querySelectorAll("[data-panel]")) {
   button.onclick = () => openPanel(button.dataset.panel);
 }
@@ -393,17 +443,29 @@ header.addEventListener("click", (event) => {
   if (header.classList.contains("controls-hidden")) revealHeader();
   else hideHeader();
 });
-dialog.addEventListener("close", () => {
-  if (dialog.open) return;
+// The native close event is queued. Cancel picker work before another
+// response or generation change can reopen a dismissed panel.
+function closePanel() {
+  if (!dialog.open) return;
+  dialog.close();
   ++panelVersion;
   panels[panel]?.close?.();
   panel = null;
+  syncArt();
   updateClock();
   revealHeader();
-});
+}
 document.addEventListener("pointerdown", revealOnInteraction);
 document.addEventListener("keydown", revealOnInteraction);
 
+$("#art-settings-form").onsubmit = async event => {
+  event.preventDefault();
+  if (await send("art-mode", {
+    automatic: $("#art-auto").checked,
+    intervalSeconds: Number($("#art-interval").value),
+    maxAgeDays: Number($("#art-age").value),
+  })) backPanel();
+};
 $("#clock-style").onchange = updateClock;
 $("#search-weather").onclick = searchWeather;
 $("#weather-query").onkeydown = (event) => {
@@ -452,3 +514,4 @@ updateClock();
 renderScreen();
 connect();
 setInterval(updateClock, 1000);
+setInterval(frame.tick, 250);

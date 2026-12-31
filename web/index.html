@@ -99,6 +99,9 @@
     </div>
   </footer>
 
+  <dialog id="art-frame" aria-label="Album artwork. Tap or press Escape to exit.">
+    <canvas></canvas><canvas></canvas>
+  </dialog>
   <dialog id="panel" aria-labelledby="panel-title">
     <header class="panel-heading">
       <button class="quiet" id="back-panel" type="button" hidden>Back</button>
@@ -127,15 +130,56 @@
         </form>
       </section>
       <section id="module-panel" class="module-list" hidden></section>
+      <section id="art-panel" hidden>
+        <div class="module-list">
+          <button id="art-start" type="button"><strong>Slideshow</strong><small>Shuffle saved covers</small></button>
+          <button id="art-current" type="button"><strong>Pin current album</strong><small>Keep the playing or paused album on screen</small></button>
+          <button type="button" data-panel="albums"><strong>Choose an album</strong><small>Browse saved covers or search Jellyfin</small></button>
+        </div>
+        <p class="art-status muted" role="status"></p>
+      </section>
+      <section id="albums-panel" hidden>
+        <div class="art-browse">
+          <button class="primary" type="button" data-panel="artSearch">Search Jellyfin</button>
+          <div id="art-pages" hidden>
+            <button type="button" id="art-prev">Previous</button>
+            <button type="button" id="art-next">Next</button>
+          </div>
+        </div>
+        <p class="art-status muted" role="status"></p>
+        <div id="art-grid"></div>
+      </section>
+      <section id="art-search-panel" hidden>
+        <form id="art-search-form">
+          <div class="art-query-row">
+            <label class="field"><input id="art-query" aria-label="Album title" placeholder="Album title" inputmode="none" maxlength="120" autocomplete="off" required></label>
+            <button id="art-submit" class="primary" type="submit">Search</button>
+            <button id="art-cancel" type="button">Cancel</button>
+          </div>
+          <div id="art-keyboard"></div>
+        </form>
+        <button type="button" id="art-new-search" hidden>New search</button>
+        <p class="art-status muted" role="status"></p>
+        <div id="art-results" class="module-list"></div>
+      </section>
       <section id="settings-panel" hidden>
         <ul class="settings-list">
           <li><button type="button" data-panel="theme">Theme</button></li>
           <li><button type="button" data-panel="playbackLayout">Layout</button></li>
           <li><button type="button" data-panel="cover">Album cover</button></li>
+          <li><button type="button" data-panel="artSettings">Art Mode</button></li>
           <li><button type="button" data-panel="titleScroll">Title scrolling</button></li>
           <li><button type="button" data-panel="glance">Clock &amp; weather</button></li>
           <li><button type="button" data-panel="jellyfinSettings">Jellyfin</button></li>
         </ul>
+      </section>
+      <section id="art-settings-panel" hidden>
+        <form id="art-settings-form">
+          <label class="checkbox"><input id="art-auto" type="checkbox"> Start automatically after 5 minutes idle or paused</label>
+          <label class="field">Seconds per slide<input id="art-interval" type="number" min="5" max="3600" required></label>
+          <label class="field">Keep covers for this many days after last play<input id="art-age" type="number" min="1" max="365" required></label>
+          <button class="primary" type="submit">Save Art Mode</button>
+        </form>
       </section>
       <section id="theme-panel" hidden>
         <div id="theme-list" class="theme-list"></div>

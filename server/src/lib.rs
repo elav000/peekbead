@@ -465,6 +465,8 @@ fn asset(name: &str) -> Response {
             include_bytes!("../../web/display.css"),
         ),
         "display.js" => (SCRIPT, include_bytes!("../../web/display.js")),
+        "art-mode.js" => (SCRIPT, include_bytes!("../../web/art-mode.js")),
+        "art-picker.js" => (SCRIPT, include_bytes!("../../web/art-picker.js")),
         "jellyfin-screen.js" => (SCRIPT, include_bytes!("../../web/jellyfin-screen.js")),
         "services-screen.js" => (SCRIPT, include_bytes!("../../web/services-screen.js")),
         "ui.js" => (SCRIPT, include_bytes!("../../web/ui.js")),

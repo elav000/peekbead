@@ -663,3 +663,35 @@ form, #setup-wait { display: grid; gap: 12px; justify-items: start; }
   .theme-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .brand { font-size: .94rem; }
 }
+
+#art-frame {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  max-height: none;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  overflow: hidden;
+  background: black;
+  cursor: none;
+  touch-action: manipulation;
+  outline: none;
+}
+#art-frame canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#art-frame canvas + canvas { opacity: 0; transition: opacity 2s linear; }
+.art-status:not(:empty), #art-results:not(:empty), #art-grid:not(:empty) { margin-top: 10px; }
+.art-browse { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+#art-grid, #art-results { max-height: calc(100dvh - 200px); overflow-y: auto; }
+#art-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+#art-grid button { aspect-ratio: 1; padding: 3px; min-width: 0; overflow: hidden; }
+#art-grid img { display: block; width: 100%; height: 100%; object-fit: contain; border-radius: 5px; }
+#art-results { grid-template-columns: minmax(0, 1fr); }
+#art-results button { min-width: 0; }
+#art-search-form { grid-template-columns: minmax(0, 1fr); }
+.art-query-row, #art-keyboard, #art-keyboard > div { display: flex; width: 100%; gap: 6px; }
+.art-query-row label, .art-query-row input { min-width: 0; }
+#art-keyboard { flex-direction: column; }
+#art-keyboard button { flex: 1; padding-inline: 2px; }
+#art-keyboard > div:last-child button:nth-child(2) { flex: 3; }
