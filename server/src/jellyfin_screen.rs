@@ -10,9 +10,9 @@ use sha2::{Digest, Sha256};
 use tokio::task::AbortHandle;
 
 use crate::{
-    ApiError, ApiResult, App,
+    ApiError, ApiResult, App, art_mode,
     jellyfin::{self, Connection},
-    playback::{Artwork, Devices},
+    playback::{Artwork, Devices, Play},
     settings::{self, text},
 };
 
@@ -39,19 +39,24 @@ impl Jellyfin {
         } else {
             Connection::load(settings::load(&directory.join("connection.json")))
         };
+        let (devices, pin_path) = Self::load_devices(directory, connection.as_deref(), demo);
+        let status = if connection.is_some() {
+            "connecting"
+        } else {
+            "unconfigured"
+        };
         let mut display = Self {
-            connection: None,
+            connection,
             viewers: 0,
             paused: settings::load(&directory.join("jellyfin-updates.json"))["paused"] == true,
-            status: "unconfigured",
+            status,
             setup: json!({}),
             setup_task: None,
-            devices: Devices::new("", &Value::Null),
-            pin_path: PathBuf::new(),
+            devices,
+            pin_path,
             album_years: Vec::new(),
             demo,
         };
-        display.configure(directory, connection);
         if demo {
             display.devices.selected = display
                 .devices
@@ -63,31 +68,27 @@ impl Jellyfin {
         display
     }
 
-    fn configure(&mut self, directory: &Path, connection: Option<Arc<Connection>>) {
-        let scope = if let Some(connection) = &connection {
+    fn load_devices(
+        directory: &Path,
+        connection: Option<&Connection>,
+        demo: bool,
+    ) -> (Devices, PathBuf) {
+        let scope = if let Some(connection) = connection {
             digest(
                 format!("{}\n{}", connection.url, connection.user_id).as_bytes(),
                 24,
             )
-        } else if self.demo {
+        } else if demo {
             "demo".to_owned()
         } else {
             "none".to_owned()
         };
-        self.pin_path = directory.join("devices").join(format!("{scope}.json"));
-        self.devices = Devices::new(
-            connection
-                .as_ref()
-                .map_or("", |config| config.device_id.as_str()),
-            &settings::load(&self.pin_path),
+        let pin_path = directory.join("devices").join(format!("{scope}.json"));
+        let devices = Devices::new(
+            connection.map_or("", |config| config.device_id.as_str()),
+            &settings::load(&pin_path),
         );
-        self.status = if connection.is_some() {
-            "connecting"
-        } else {
-            "unconfigured"
-        };
-        self.connection = connection;
-        self.album_years.clear();
+        (devices, pin_path)
     }
 
     fn update_demo(&mut self, elapsed: f64) {
@@ -118,6 +119,13 @@ impl Jellyfin {
     fn same_connection(&self, expected: &Arc<Connection>) -> bool {
         self.active()
             .is_some_and(|connection| Arc::ptr_eq(connection, expected))
+    }
+
+    pub fn art_selection(&self) -> Option<(Arc<Connection>, Option<Play>)> {
+        if self.status != "ready" || self.devices.selected.is_none() {
+            return None;
+        }
+        Some((self.active()?.clone(), self.devices.playing_art()))
     }
 
     fn artwork(&self) -> Option<(String, &Artwork)> {
@@ -319,27 +327,23 @@ pub fn setup(app: &App, payload: &Value) -> Result<(), ApiError> {
             let shared = payload["shared"] == true;
             let allow_admin = payload["allowAdmin"] == true;
             let app = app.clone();
-            jellyfin.setup_task = Some(tokio::spawn(async move {
-                let result = tokio::time::timeout(Duration::from_secs(300), jellyfin::quick_connect(&app.client, url, shared, allow_admin, |code| {
-                    app.model().jellyfin.setup = json!({"state": "waiting", "code": code});
-                    app.publish();
-                })).await.unwrap_or(Err("The Quick Connect code expired. Request a new code."));
-                let mut model = app.model();
-                let jellyfin = &mut model.jellyfin;
-                jellyfin.setup = match result {
-                    Ok(config) => {
-                        if settings::save(&app.directory.join("connection.json"), &config).is_ok() {
-                            jellyfin.configure(&app.directory, Some(Arc::new(config)));
-                            app.jellyfin_changed.send_modify(|tick| *tick += 1);
-                            json!({"state": "done"})
-                        } else {
-                            json!({"state": "error", "message": "Could not save the Jellyfin connection."})
-                        }
-                    }
-                    Err(message) => json!({"state": "error", "message": message}),
-                };
-                app.publish();
-            }).abort_handle());
+            jellyfin.setup_task = Some(
+                tokio::spawn(async move {
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(300),
+                        jellyfin::quick_connect(&app.client, url, shared, allow_admin, |code| {
+                            app.model().jellyfin.setup = json!({"state": "waiting", "code": code});
+                            app.publish();
+                        }),
+                    )
+                    .await
+                    .unwrap_or(Err("The Quick Connect code expired. Request a new code."));
+                    let task = tokio::task::id();
+                    let _ =
+                        tokio::task::spawn_blocking(move || finish_setup(&app, task, result)).await;
+                })
+                .abort_handle(),
+            );
         }
         "reset" => {
             if let Some(task) = jellyfin.setup_task.take() {
@@ -350,6 +354,47 @@ pub fn setup(app: &App, payload: &Value) -> Result<(), ApiError> {
         _ => return Err("Unknown setup action.".into()),
     }
     Ok(())
+}
+
+fn finish_setup(app: &App, task: tokio::task::Id, result: Result<Connection, &'static str>) {
+    let current = |jellyfin: &Jellyfin| {
+        jellyfin
+            .setup_task
+            .as_ref()
+            .is_some_and(|handle| handle.id() == task)
+    };
+    let mut archive = app.archive.lock().expect("archive lock");
+    if !current(&app.model().jellyfin) {
+        return;
+    }
+    // Commit the connection and prepare its cache without holding the display lock during I/O.
+    let result = result.and_then(|config| {
+        settings::save(&app.directory.join("connection.json"), &config)
+            .map_err(|_| "Could not save the Jellyfin connection.")?;
+        let (devices, pin_path) = Jellyfin::load_devices(&app.directory, Some(&config), false);
+        let (art_mode, cache) = art_mode::ArtMode::open(&app.directory, Some(&config), false);
+        *archive = cache;
+        Ok((config, devices, pin_path, art_mode))
+    });
+    let mut model = app.model();
+    let state = match result {
+        Ok((config, devices, pin_path, art_mode)) => {
+            model.art_mode = art_mode;
+            let jellyfin = &mut model.jellyfin;
+            jellyfin.connection = Some(Arc::new(config));
+            jellyfin.devices = devices;
+            jellyfin.pin_path = pin_path;
+            jellyfin.album_years.clear();
+            jellyfin.status = "connecting";
+            app.jellyfin_changed.send_modify(|tick| *tick += 1);
+            json!({"state": "done"})
+        }
+        Err(message) => json!({"state": "error", "message": message}),
+    };
+    if current(&model.jellyfin) {
+        model.jellyfin.setup = state;
+    }
+    app.publish();
 }
 
 pub async fn poll(app: App, demo: bool) {
@@ -372,7 +417,7 @@ pub async fn poll(app: App, demo: bool) {
                 result = connection.sessions(&app.client) => result,
                 _ = changed.changed() => { refresh_after_command = false; continue; },
             };
-            {
+            let access = {
                 let mut model = app.model();
                 if changed.has_changed().unwrap_or(true)
                     || !model.jellyfin.same_connection(&connection)
@@ -383,6 +428,10 @@ pub async fn poll(app: App, demo: bool) {
                 if result.0 == "ready" {
                     model.jellyfin.devices.update(&result.1);
                 }
+                model.art_mode.authorize(result.0)
+            };
+            if let Some(access) = access {
+                art_mode::persist_access(app.clone(), access).await;
             }
             app.publish();
         } else {

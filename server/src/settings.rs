@@ -80,3 +80,21 @@ pub fn rows(value: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
         .filter(|row| row.is_object())
 }
+
+pub fn art_cache_dir(directory: &Path) -> PathBuf {
+    // Embedded servers with a custom settings directory must never share the user's cache.
+    if directory != data_dir() || std::env::var_os("PEEKBEAD_HOME").is_some_and(|v| !v.is_empty()) {
+        return directory.join("cache/art-mode");
+    }
+    std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(
+            || {
+                std::env::home_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join(".cache")
+            },
+            PathBuf::from,
+        )
+        .join("peekbead/art-mode")
+}

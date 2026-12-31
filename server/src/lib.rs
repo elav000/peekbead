@@ -1,4 +1,5 @@
 mod art_cache;
+mod art_mode;
 mod glance;
 mod jellyfin;
 mod jellyfin_screen;
@@ -132,20 +133,28 @@ fn appearance(path: &Path) -> Value {
 struct Model {
     demo: bool,
     appearance: Value,
+    art_mode: art_mode::ArtMode,
     jellyfin: jellyfin_screen::Jellyfin,
     glance: glance::Glance,
     services: services::Services,
 }
 
 impl Model {
-    fn new(directory: &Path, demo: bool) -> Self {
-        Self {
-            demo,
-            appearance: appearance(&directory.join("appearance.json")),
-            jellyfin: jellyfin_screen::Jellyfin::new(directory, demo),
-            glance: glance::Glance::new(&directory.join("clock-weather.json")),
-            services: services::Services::new(&directory.join("services.json"), demo),
-        }
+    fn new(directory: &Path, demo: bool) -> (Self, art_mode::Archive) {
+        let jellyfin = jellyfin_screen::Jellyfin::new(directory, demo);
+        let (art_mode, archive) =
+            art_mode::ArtMode::open(directory, jellyfin.connection.as_deref(), demo);
+        (
+            Self {
+                demo,
+                appearance: appearance(&directory.join("appearance.json")),
+                jellyfin,
+                art_mode,
+                glance: glance::Glance::new(&directory.join("clock-weather.json")),
+                services: services::Services::new(&directory.join("services.json"), demo),
+            },
+            archive,
+        )
     }
 
     fn message(&self) -> Message {
@@ -156,6 +165,7 @@ impl Model {
         value["coverStyle"] = self.appearance["cover"].clone();
         value["titleScroll"] = self.appearance["titleScroll"].clone();
         value["playbackLayout"] = self.appearance["layout"].clone();
+        value["artMode"] = self.art_mode.snapshot();
         value["glance"] = self.glance.snapshot();
         value["services"] = self.services.snapshot();
         Message::text(value.to_string())
@@ -192,6 +202,7 @@ type App = Arc<Display>;
 
 struct Display {
     model: Mutex<Model>,
+    archive: Mutex<art_mode::Archive>,
     directory: PathBuf,
     client: reqwest::Client,
     updated: watch::Sender<u64>,
@@ -208,8 +219,10 @@ impl Display {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()?;
+        let (model, archive) = Model::new(&directory, demo);
         Ok(Arc::new(Self {
-            model: Mutex::new(Model::new(&directory, demo)),
+            model: Mutex::new(model),
+            archive: Mutex::new(archive),
             directory,
             client,
             updated: watch::channel(0).0,
@@ -344,6 +357,7 @@ async fn commands(
                 | "setup"
                 | "jellyfin-updates"
                 | "services"
+                | "art-mode"
                 | "clock-weather"
                 | "weather-search"
         )
@@ -379,6 +393,7 @@ async fn run_command(app: &App, command: &str, payload: &Value) -> ApiResult {
     match command {
         "playback" => return jellyfin_screen::playback(app, payload).await,
         "weather-search" => return glance::search(&app.client, payload).await,
+        "art-mode" => art_mode::change(app.clone(), payload.clone()).await?,
         "setup" => jellyfin_screen::setup(app, payload)?,
         "selection" => app.model().jellyfin.select(payload)?,
         "jellyfin-updates" => {
@@ -455,6 +470,8 @@ fn router(app: App) -> Router {
         )
         .route("/api/{command}", post(commands))
         .route("/api/artwork/{key}", get(artwork))
+        .route("/api/art-mode/covers", get(art_mode::covers))
+        .route("/api/art-mode/covers/{id}", get(art_mode::cover))
         .route("/ws", get(stream))
         .layer(axum::extract::DefaultBodyLimit::max(8192))
         .layer(middleware::from_fn(perimeter))
@@ -470,10 +487,11 @@ pub async fn serve(
     if listener.local_addr()?.ip() != Ipv4Addr::LOCALHOST {
         return Err("PeekBead requires a loopback listener.".into());
     }
-    let app = Display::new(directory, demo)?;
+    let app = tokio::task::spawn_blocking(move || Display::new(directory, demo)).await??;
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(jellyfin_screen::poll(app.clone(), demo));
     tasks.spawn(jellyfin_screen::poll_album(app.clone()));
+    tasks.spawn(art_mode::collect(app.clone()));
     tasks.spawn(glance::poll(app.clone()));
     if !demo {
         tasks.spawn(services::poll(app.clone()));

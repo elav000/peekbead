@@ -3,6 +3,7 @@ use std::{sync::Arc, time::Duration};
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
@@ -39,6 +40,14 @@ impl Connection {
             return None;
         }
         Some(Arc::new(connection))
+    }
+
+    pub fn cache_scope(&self) -> String {
+        let identity = (&self.url, &self.user_id, &self.device_id, &self.token);
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).expect("string tuple"))
+        )
     }
 
     fn request(&self, client: &Client, method: reqwest::Method, path: &str) -> RequestBuilder {

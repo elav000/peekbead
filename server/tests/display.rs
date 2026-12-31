@@ -9,7 +9,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
@@ -511,4 +511,362 @@ async fn services_updates_are_independent_of_playback_viewers() {
     .await;
     upstream.abort();
     task.abort();
+}
+
+#[tokio::test]
+async fn art_mode_preferences() {
+    let temp = tempfile::tempdir().unwrap();
+    let (base, task) = kiosk(temp.path(), false).await;
+    let prefs = json!({"automatic":true, "intervalSeconds":5, "maxAgeDays":365});
+    assert_eq!(
+        command(&base, "art-mode", prefs.clone()).await.status(),
+        200
+    );
+    for (key, value) in [
+        ("intervalSeconds", json!(4)),
+        ("intervalSeconds", json!(3601)),
+        ("intervalSeconds", json!(5.5)),
+        ("maxAgeDays", json!(0)),
+        ("maxAgeDays", json!(366)),
+        ("automatic", json!(1)),
+        ("available", json!(true)),
+        ("generation", json!("spoof")),
+    ] {
+        let mut invalid = prefs.clone();
+        invalid[key] = value;
+        assert_eq!(command(&base, "art-mode", invalid).await.status(), 400);
+    }
+    task.abort();
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = websocket(&base).await;
+    let state = snapshot(&mut socket, Duration::from_secs(1), |_| true).await;
+    let art = &state["artMode"];
+    assert_eq!(art["automatic"], true);
+    assert_eq!(art["intervalSeconds"], 5);
+    assert_eq!(art["maxAgeDays"], 365);
+    assert_eq!(art["available"], false);
+    assert_eq!(art_get(&base, "").await.status(), 403);
+    task.abort();
+}
+
+#[derive(Default)]
+struct ArtServer {
+    session: std::sync::Mutex<Value>,
+    requests: AtomicUsize,
+    fail_first: AtomicBool,
+    delayed: Notify,
+    release: Notify,
+}
+
+impl ArtServer {
+    fn play(&self, track: &str, revision: &str, paused: bool) {
+        *self.session.lock().unwrap() = json!([{
+            "Id":"session", "DeviceId":"desk", "UserId":"listener",
+            "NowPlayingItem": {"Type":"Audio", "Id":track, "Name":track,
+                "AlbumId":"22222222222222222222222222222222", "AlbumPrimaryImageTag":revision},
+            "PlayState":{"IsPaused":paused}
+        }]);
+    }
+}
+
+async fn art_server(temp: &Path) -> (Arc<ArtServer>, String, JoinHandle<()>) {
+    let upstream = listener().await;
+    let url = format!("http://{}", upstream.local_addr().unwrap());
+    let fake = Arc::new(ArtServer::default());
+    fake.play("first", "v1", false);
+    let server = Router::new()
+        .route("/Sessions", get(|State(fake): State<Arc<ArtServer>>| async move {
+            let data = fake.session.lock().unwrap().clone();
+            match data.as_u64() {
+                Some(code) => Err(StatusCode::from_u16(code as u16).unwrap()),
+                None => Ok(Json(data)),
+            }
+        }))
+        .route("/Items/22222222222222222222222222222222/Images/Primary", get(|State(fake): State<Arc<ArtServer>>, Query(query): Query<Value>| async move {
+            fake.requests.fetch_add(1, Ordering::Relaxed);
+            if fake.fail_first.swap(false, Ordering::Relaxed) {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            if query["tag"] == "delayed" {
+                fake.delayed.notify_one();
+                fake.release.notified().await;
+            }
+            Ok(([("content-type", "image/webp")], include_bytes!("../../web/demo-cover.webp").as_slice()))
+        }))
+        .route("/QuickConnect/Initiate", post(|| async { Json(json!({"Secret":"secret","Code":"123456"})) }))
+        .route("/QuickConnect/Connect", get(|| async { Json(json!({"Authenticated":true})) }))
+        .route("/Users/AuthenticateWithQuickConnect", post(|| async {
+            Json(json!({"AccessToken":"new-token", "User":{"Id":"other", "Policy":{"IsAdministrator":false}}}))
+        }))
+        .with_state(fake.clone());
+    let task = tokio::spawn(async move { axum::serve(upstream, server).await.unwrap() });
+    std::fs::write(
+        temp.join("connection.json"),
+        json!({
+            "url":url, "device_id":"peekbead", "token":"test-token", "user_id":"listener"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (fake, url, task)
+}
+
+const ART_WAIT: Duration = Duration::from_secs(2);
+
+async fn art_get(base: &str, suffix: &str) -> reqwest::Response {
+    let response = reqwest::get(format!("{base}/api/art-mode/covers{suffix}"))
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    response
+}
+
+async fn cover_ids(base: &str) -> Vec<String> {
+    let response = art_get(base, "").await;
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+async fn wait_for_cover(base: &str, previous: &str) -> String {
+    timeout(ART_WAIT, async {
+        loop {
+            let ids = cover_ids(base).await;
+            if !ids.is_empty() && ids[0] != previous {
+                assert_eq!(ids.len(), 1);
+                return ids[0].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn pin_desk(base: &str) -> Socket {
+    let mut socket = websocket(base).await;
+    view(&mut socket, json!("jellyfin")).await;
+    snapshot(&mut socket, ART_WAIT, |s| s["status"] == "ready").await;
+    assert_eq!(
+        command(base, "selection", json!({"action":"pin","id":"desk"}))
+            .await
+            .status(),
+        200
+    );
+    snapshot(&mut socket, ART_WAIT, |s| s["pinned"] == "desk").await;
+    socket
+}
+
+async fn repoll(socket: &mut Socket, status: &str) -> Value {
+    view(socket, Value::Null).await;
+    snapshot(socket, ART_WAIT, |s| s["status"] == "connecting").await;
+    view(socket, json!("jellyfin")).await;
+    snapshot(socket, ART_WAIT, |s| s["status"] == status).await
+}
+
+fn art_root(temp: &Path) -> std::path::PathBuf {
+    std::fs::read_dir(temp.join("cache/art-mode"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+}
+
+fn played(index: &Path) -> u64 {
+    serde_json::from_slice::<Value>(&std::fs::read(index).unwrap()).unwrap()[0]["played"]
+        .as_u64()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn art_mode_collection() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    let first = wait_for_cover(&base, "").await;
+    let index = art_root(temp.path()).join("index.json");
+    let first_play = played(&index);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    fake.play("second", "v1", false);
+    let state = repoll(&mut socket, "ready").await;
+    let art = &state["artMode"];
+    assert_eq!(art["automatic"], false);
+    assert_eq!(art["intervalSeconds"], 30);
+    assert_eq!(art["maxAgeDays"], 90);
+    assert_eq!(art["available"], true);
+    let generation = art["generation"].as_str().unwrap();
+    assert!(!generation.is_empty() && !generation.contains("test-token"));
+    timeout(ART_WAIT, async {
+        while played(&index) == first_play {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let last = played(&index);
+    let ids = cover_ids(&base).await;
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids[0], first);
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 1);
+    socket.close(None).await.unwrap();
+    task.abort();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = websocket(&base).await;
+    view(&mut socket, json!("jellyfin")).await;
+    snapshot(&mut socket, ART_WAIT, |s| {
+        s["devices"][0]["state"] == "playing"
+    })
+    .await;
+    fake.play("second", "v1", true);
+    for _ in 0..2 {
+        let state = repoll(&mut socket, "ready").await;
+        assert_eq!(state["devices"][0]["state"], "paused");
+    }
+    assert_eq!(cover_ids(&base).await, ids);
+    assert_eq!(played(&index), last);
+    fake.play("second", "v2", false);
+    repoll(&mut socket, "ready").await;
+    let revised = wait_for_cover(&base, &first).await;
+    assert_eq!(art_get(&base, &format!("/{first}")).await.status(), 404);
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 2);
+    socket.close(None).await.unwrap();
+    task.abort();
+
+    *fake.session.lock().unwrap() = json!(503);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = websocket(&base).await;
+    view(&mut socket, json!("jellyfin")).await;
+    let offline = snapshot(&mut socket, ART_WAIT, |s| s["status"] == "unavailable").await;
+    assert_eq!(offline["artMode"]["generation"], generation);
+    assert_eq!(offline["artMode"]["available"], true);
+    assert_eq!(cover_ids(&base).await, std::slice::from_ref(&revised));
+    let suffix = format!("/{revised}");
+    let jpeg = art_get(&base, &suffix).await;
+    assert_eq!(jpeg.headers()["content-type"], "image/jpeg");
+    assert!(image::load_from_memory(&jpeg.bytes().await.unwrap()).is_ok());
+    *fake.session.lock().unwrap() = json!(401);
+    view(&mut socket, Value::Null).await;
+    view(&mut socket, json!("jellyfin")).await;
+    let denied = snapshot(&mut socket, ART_WAIT, |s| s["status"] == "unauthenticated").await;
+    assert_eq!(denied["artMode"]["available"], false);
+    let status = art_get(&base, "").await.status();
+    assert_eq!(status, 403);
+    assert_eq!(art_get(&base, &suffix).await.status(), 403);
+    socket.close(None).await.unwrap();
+    task.abort();
+    *fake.session.lock().unwrap() = json!(503);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = websocket(&base).await;
+    view(&mut socket, json!("jellyfin")).await;
+    snapshot(&mut socket, ART_WAIT, |s| s["status"] == "unavailable").await;
+    assert_eq!(art_get(&base, "").await.status(), 403);
+    *fake.session.lock().unwrap() = json!([]);
+    view(&mut socket, Value::Null).await;
+    view(&mut socket, json!("jellyfin")).await;
+    snapshot(&mut socket, ART_WAIT, |s| s["status"] == "ready").await;
+    assert_eq!(cover_ids(&base).await, [revised]);
+    socket.close(None).await.unwrap();
+    task.abort();
+    std::fs::remove_file(temp.path().join("connection.json")).unwrap();
+    let (base, task) = kiosk(temp.path(), false).await;
+    assert_eq!(art_get(&base, &suffix).await.status(), 403);
+    assert!(!index.exists());
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_mode_collection_discards_delayed_fetch_after_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, url, upstream) = art_server(temp.path()).await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    let id = wait_for_cover(&base, "").await;
+    fake.play("second", "delayed", false);
+    let previous = repoll(&mut socket, "ready").await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    let old_root = art_root(temp.path());
+    fake.session.lock().unwrap()[0]["UserId"] = json!("other");
+    assert_eq!(
+        command(&base, "setup", json!({"action":"start", "url":url}))
+            .await
+            .status(),
+        200
+    );
+    let next = snapshot(&mut socket, Duration::from_secs(5), |s| {
+        s["setup"]["state"] == "done"
+    })
+    .await;
+    assert_ne!(
+        next["artMode"]["generation"],
+        previous["artMode"]["generation"]
+    );
+    assert!(!old_root.exists());
+    fake.release.notify_one();
+    snapshot(&mut socket, ART_WAIT, |s| s["status"] == "ready").await;
+    assert_eq!(
+        command(&base, "selection", json!({"action":"select","id":"desk"}))
+            .await
+            .status(),
+        200
+    );
+    // Reaching the second fetch means the collector finished handling the stale response.
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    assert_eq!(art_get(&base, &format!("/{id}")).await.status(), 404);
+    assert!(cover_ids(&base).await.is_empty());
+    fake.release.notify_one();
+    wait_for_cover(&base, &id).await;
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_mode_collection_retries_and_prunes_without_reviving_an_expired_play() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    fake.fail_first.store(true, Ordering::Relaxed);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    timeout(ART_WAIT, async {
+        while fake.fail_first.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    repoll(&mut socket, "ready").await;
+    let id = wait_for_cover(&base, "").await;
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 2);
+    socket.close(None).await.unwrap();
+    task.abort();
+    let root = art_root(temp.path());
+    let past = chrono::Utc::now().timestamp() - 2 * 86_400;
+    for file in ["index.json", "last-play.json"] {
+        let path = root.join(file);
+        let mut data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let record = if data.is_array() {
+            &mut data[0]
+        } else {
+            &mut data
+        };
+        record["played"] = json!(past);
+        std::fs::write(path, data.to_string()).unwrap();
+    }
+    let (base, task) = kiosk(temp.path(), false).await;
+    assert_eq!(cover_ids(&base).await, [id]);
+    let prefs = json!({"automatic":false,"intervalSeconds":30,"maxAgeDays":1});
+    assert_eq!(command(&base, "art-mode", prefs).await.status(), 200);
+    assert!(cover_ids(&base).await.is_empty());
+    let mut socket = websocket(&base).await;
+    view(&mut socket, json!("jellyfin")).await;
+    snapshot(&mut socket, ART_WAIT, |s| s["status"] == "ready").await;
+    fake.play("second", "delayed", false);
+    repoll(&mut socket, "ready").await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    assert!(cover_ids(&base).await.is_empty());
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 3);
+    task.abort();
+    upstream.abort();
 }

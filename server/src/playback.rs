@@ -13,6 +13,27 @@ const TICKS_PER_SECOND: f64 = 10_000_000.0;
 const MAX_REPORT_AGE: f64 = 90.0;
 pub type Artwork = Vec<(String, Option<String>)>;
 
+#[derive(Clone, PartialEq)]
+pub struct Play {
+    pub identity: String,
+    pub artwork: Artwork,
+}
+
+impl Play {
+    // Album first, otherwise the item's own image. A fallback track ID changes between
+    // songs and is not itself evidence of a revised album cover.
+    pub fn album(&self) -> &str {
+        &self.artwork[0].0
+    }
+
+    pub fn revision(&self) -> &str {
+        self.artwork
+            .iter()
+            .find_map(|(_, tag)| tag.as_deref())
+            .unwrap_or_default()
+    }
+}
+
 fn id(value: &Value) -> Option<String> {
     Uuid::parse_str(value.as_str()?)
         .ok()
@@ -432,6 +453,17 @@ impl Devices {
     pub fn artwork(&self) -> Option<&Artwork> {
         let refs = &self.selected()?.artwork;
         (!refs.is_empty()).then_some(refs)
+    }
+
+    pub fn playing_art(&self) -> Option<Play> {
+        let row = self.selected()?;
+        if row.state != "playing" {
+            return None;
+        }
+        Some(Play {
+            identity: json!([self.selected, row.sample.0, row.sample.1]).to_string(),
+            artwork: self.artwork()?.clone(),
+        })
     }
 
     pub fn album_id(&self) -> Option<&str> {
