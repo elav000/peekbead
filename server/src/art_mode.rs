@@ -202,7 +202,12 @@ impl Archive {
         }
     }
 
-    fn pending(&mut self, play: Option<Play>, observed: u64, days: u32) -> Option<(Play, u64)> {
+    fn pending(
+        &mut self,
+        play: Option<Play>,
+        observed: u64,
+        days: u32,
+    ) -> Option<(Play, u64, Option<String>)> {
         let path = self.root.join("last-play.json");
         let Some(play) = play else {
             if self.last.take().is_some() {
@@ -224,10 +229,12 @@ impl Archive {
         }
         let played = self.last.as_ref()?.played;
         let (album, revision) = cover_key(&play.artwork);
-        if expired(played, days) || self.cache.as_mut()?.touch(album, revision, played) {
+        let cache = self.cache.as_mut()?;
+        if expired(played, days) || cache.touch(album, revision, played) {
             return None;
         }
-        Some((play, played))
+        let previous = cache.album_version(album).map(str::to_owned);
+        Some((play, played, previous))
     }
 }
 
@@ -436,12 +443,17 @@ pub async fn pin(app: &App, payload: &Value) -> ApiResult {
     };
     let selected = now();
     let lookup = artwork.clone();
-    let cached = with_archive(app, generation, move |archive, _| {
+    let (cached, previous) = with_archive(app, generation, move |archive, _| {
         let (album, revision) = cover_key(&lookup);
-        archive.cache.as_ref()?.cached_id(album, revision)
+        let cache = archive.cache.as_ref()?;
+        Some((
+            cache.cached_id(album, revision),
+            cache.album_version(album).map(str::to_owned),
+        ))
     })
     .await
-    .ok_or_else(denied)?;
+    .ok_or_else(denied)?
+    .ok_or(ApiError::upstream("Could not open the cover cache."))?;
     if let Some(id) = cached {
         return Ok(json!({"id":id}));
     }
@@ -449,17 +461,25 @@ pub async fn pin(app: &App, payload: &Value) -> ApiResult {
     let (bytes, _) = check_response(app, generation, result).await?;
     let id = with_archive(app, generation, move |archive, _| {
         let (album, revision) = cover_key(&artwork);
-        let cache = archive.cache.as_mut()?;
-        // A concurrent pin or play may have saved this image during the fetch.
+        let failed = || ApiError::upstream("Could not save the album cover.");
+        let cache = archive.cache.as_mut().ok_or_else(failed)?;
+        // Reuse a concurrent import, but never overwrite a different intervening revision.
         if let Some(id) = cache.cached_id(album, revision) {
-            return Some(id);
+            return Ok(id);
         }
-        cache.store(album, revision, &bytes, selected).ok()?;
-        cache.cached_id(album, revision)
+        if cache.album_version(album) != previous.as_deref() {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "The album cover changed. Try again.",
+            ));
+        }
+        cache
+            .store(album, revision, &bytes, selected)
+            .map_err(|_| failed())?;
+        cache.cached_id(album, revision).ok_or_else(failed)
     })
     .await
-    .ok_or_else(denied)?
-    .ok_or(ApiError::upstream("Could not save the album cover."))?;
+    .ok_or_else(denied)??;
     Ok(json!({"id":id}))
 }
 
@@ -477,7 +497,7 @@ async fn save_play(app: &App, observation: Observation) -> bool {
     let Some(pending) = pending else {
         return false;
     };
-    let Some((play, played)) = pending else {
+    let Some((play, played, previous)) = pending else {
         return true;
     };
     let result = connection.artwork(&app.client, &play.artwork).await;
@@ -488,8 +508,9 @@ async fn save_play(app: &App, observation: Observation) -> bool {
         let (album, revision) = cover_key(&play.artwork);
         expired(played, days)
             || archive.cache.as_mut().is_some_and(|cache| {
-                // Preserve the local ID if a picker imported this cover during the fetch.
+                // A superseded observation is handled, not a failed fetch to retry.
                 cache.touch(album, revision, played)
+                    || cache.album_version(album) != previous.as_deref()
                     || cache.store(album, revision, &bytes, played).is_ok()
             })
     })

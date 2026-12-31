@@ -1237,12 +1237,25 @@ async fn art_picker_can_pin_paused_current_and_live_art_401_blocks_the_cache() {
 
 #[tokio::test]
 async fn art_picker_pin_survives_a_concurrent_collector_download() {
+    pin_during_collection(None).await;
+}
+
+#[tokio::test]
+async fn art_picker_late_collector_cannot_replace_newer_revision() {
+    pin_during_collection(Some("newer")).await;
+}
+
+async fn pin_during_collection(new_revision: Option<&str>) {
     let temp = tempfile::tempdir().unwrap();
     let (fake, _, upstream) = art_server(temp.path()).await;
     fake.play("playing", "slow-first", false);
     let (base, task) = kiosk(temp.path(), false).await;
     let mut socket = pin_desk(&base).await;
     timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    if let Some(revision) = new_revision {
+        // Pause so the collector cannot repair a stale write before we check the pin.
+        fake.play("playing", revision, true);
+    }
     let state = repoll(&mut socket, "ready").await;
     let pinned: Value = pin_art(&base, &state["artMode"]["generation"], "current")
         .await
@@ -1254,7 +1267,49 @@ async fn art_picker_pin_survives_a_concurrent_collector_download() {
     fake.play("next", "delayed", false);
     repoll(&mut socket, "ready").await;
     timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
-    assert_eq!(pinned, json!({"id":cover_ids(&base).await[0]}));
+    assert_pinned_cover(&base, &pinned).await;
+    task.abort();
+    upstream.abort();
+}
+
+async fn assert_pinned_cover(base: &str, pinned: &Value) {
+    let id = pinned["id"].as_str().unwrap();
+    let response = art_get(base, &format!("/{id}")).await;
+    assert_eq!(response.status(), 200);
+    assert!(image::load_from_memory(&response.bytes().await.unwrap()).is_ok());
+    assert_eq!(cover_ids(base).await, [id]);
+}
+
+#[tokio::test]
+async fn art_picker_late_pin_cannot_replace_newer_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = websocket(&base).await;
+    let state = snapshot(&mut socket, ART_WAIT, |_| true).await;
+    let generation = &state["artMode"]["generation"];
+    let original = search(&base, generation, "original").await;
+    assert_eq!(
+        pin_art(&base, generation, original[0]["id"].as_str().unwrap())
+            .await
+            .status(),
+        200
+    );
+    let older = search(&base, generation, "delayed").await;
+    let (late, pinned) = tokio::join!(
+        pin_art(&base, generation, older[0]["id"].as_str().unwrap()),
+        async {
+            timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+            let newer = search(&base, generation, "newer").await;
+            let response = pin_art(&base, generation, newer[0]["id"].as_str().unwrap()).await;
+            assert_eq!(response.status(), 200);
+            let pinned: Value = response.json().await.unwrap();
+            fake.release.notify_one();
+            pinned
+        }
+    );
+    assert_pinned_cover(&base, &pinned).await;
+    assert_eq!(late.status(), 409);
     task.abort();
     upstream.abort();
 }

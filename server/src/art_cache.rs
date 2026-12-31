@@ -128,6 +128,14 @@ impl ArtCache {
         Some(cover)
     }
 
+    // Every replacement gets a new local ID, even when Jellyfin reuses an image tag.
+    pub fn album_version(&self, album: &str) -> Option<&str> {
+        self.covers
+            .iter()
+            .find(|cover| cover.album == album)
+            .map(|cover| cover.id.as_str())
+    }
+
     pub fn cached_id(&self, album: &str, revision: &str) -> Option<String> {
         Some(self.matching(album, revision)?.id.clone())
     }
