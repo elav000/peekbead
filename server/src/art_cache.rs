@@ -18,6 +18,18 @@ pub const MAX_BYTES: u64 = 2_000_000_000;
 const MAX_IMAGE_BYTES: u64 = 2 * 1024 * 1024;
 pub const IMPORT_BATCH_SIZE: usize = 16;
 
+// Publish the last complete listing atomically with the covers. Older indexes
+// and archives without a listing use the original array format.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Index<C, M> {
+    Library { covers: C, confirmed: M },
+    Covers(C),
+}
+
+// None means present; Some records first confirmed absence even if no JPEG fit.
+type Confirmed = HashMap<String, Option<u64>>;
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Cover {
     album: String,
@@ -112,6 +124,7 @@ pub struct ArtCache {
     days: u32,
     limit: u64,
     covers: Vec<Cover>,
+    confirmed: Confirmed,
     albums: HashMap<String, usize>,
     bytes: u64,
     version: u64,
@@ -128,9 +141,13 @@ impl ArtCache {
         }
         directory.recursive(true).create(&root)?;
         let index = root.join("index.json");
-        let mut covers: Vec<Cover> = match fs::read(&index) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        let (mut covers, confirmed) = match fs::read(&index) {
+            Ok(bytes) => match serde_json::from_slice::<Index<Vec<Cover>, Confirmed>>(&bytes) {
+                Ok(Index::Library { covers, confirmed }) => (covers, confirmed),
+                Ok(Index::Covers(covers)) => (covers, Confirmed::new()),
+                Err(_) => Default::default(),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Default::default(),
             Err(error) => return Err(error),
         };
         covers.sort_by_key(Cover::priority);
@@ -154,13 +171,14 @@ impl ArtCache {
             }
         }
         if covers.len() != count {
-            save_index(&root, &covers)?;
+            save_index(&root, &covers, &confirmed)?;
         }
         let mut cache = Self {
             root,
             days,
             limit: MAX_BYTES,
             covers: Vec::new(),
+            confirmed,
             albums: HashMap::new(),
             bytes: 0,
             version: 0,
@@ -185,56 +203,66 @@ impl ArtCache {
     }
 
     pub fn age_start(&self, album: &str) -> Option<u64> {
-        self.album(album).map(Cover::age_start)
+        self.album(album)
+            .map(Cover::age_start)
+            .or_else(|| self.confirmed.get(album).copied().flatten())
     }
 
     pub fn member(&self, album: &str) -> bool {
-        self.album(album).is_some_and(|cover| cover.member)
+        self.album(album).map_or_else(
+            || self.confirmed.get(album) == Some(&None),
+            |cover| cover.member,
+        )
     }
 
     /// `since` is the foreground version before the page request. The caller checks
     /// generation and cancellation under the archive lock before submitting each batch.
     pub fn import_batch(
         &mut self,
-        batch: Vec<LibraryCover>,
+        mut batch: Vec<LibraryCover>,
         since: u64,
         now: u64,
     ) -> io::Result<ImportResult> {
         if batch.len() > IMPORT_BATCH_SIZE {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut result = ImportResult::default();
         let mut seen = HashSet::new();
-        let mut bytes = self.bytes;
-        let mut pending = Vec::new();
-        for LibraryCover { mut cover, jpeg } in batch {
+        batch.retain_mut(|image| {
+            let cover = &mut image.cover;
             if !seen.insert(cover.album.clone())
                 || self.superseded(&cover.album, since)
                 || self.has_revision(&cover.album, &cover.revision)
             {
-                continue;
+                return false;
             }
+            // Preserve playback history even if capacity recovery drops a missing JPEG.
             cover.member = true;
             cover.bulk = true;
             cover.added = now;
             if let Some(old) = self.album(&cover.album) {
-                bytes -= old.size;
                 cover.played = old.played;
                 cover.added = old.added;
                 cover.bulk = old.bulk;
                 cover.selection = old.selection;
                 cover.pinned_through = old.pinned_through;
             }
-            bytes += cover.size;
+            true
+        });
+        self.reclaim_capacity(&batch)?;
+        let mut result = ImportResult::default();
+        let mut bytes = self.bytes;
+        for image in &batch {
+            bytes -= self.album(&image.cover.album).map_or(0, |old| old.size);
+            bytes += image.cover.size;
             if bytes > self.limit {
                 result.full = true;
                 break;
             }
-            pending.push(LibraryCover { cover, jpeg });
+            result.imported += 1;
         }
-        result.imported = pending.len();
-        if !pending.is_empty() {
-            self.commit(pending, now)?;
+        batch.truncate(result.imported);
+        if !batch.is_empty() {
+            self.commit(batch, now)?;
         }
         Ok(result)
     }
@@ -242,8 +270,17 @@ impl ArtCache {
     /// Call only after a complete listing. A missing album that was never a member
     /// keeps its original retention date, as does an already-confirmed removal.
     pub fn reconcile(&mut self, members: &HashSet<String>, now: u64) -> io::Result<()> {
+        let mut confirmed: Confirmed = members.iter().map(|album| (album.clone(), None)).collect();
+        for (album, removed) in &self.confirmed {
+            if !members.contains(album) {
+                let removed = removed.unwrap_or(now);
+                if now.saturating_sub(removed) < u64::from(self.days) * 86_400 {
+                    confirmed.insert(album.clone(), Some(removed));
+                }
+            }
+        }
         let mut next = self.covers.clone();
-        let mut changed = false;
+        let mut changed = confirmed != self.confirmed;
         for cover in &mut next {
             let member = members.contains(&cover.album);
             if member != cover.member {
@@ -254,7 +291,8 @@ impl ArtCache {
         }
         next.retain(|cover| !cover.expired(now, self.days));
         if changed || next.len() != self.covers.len() {
-            save_index(&self.root, &next)?;
+            save_index(&self.root, &next, &confirmed)?;
+            self.confirmed = confirmed;
             self.install(next);
         }
         Ok(())
@@ -277,7 +315,11 @@ impl ArtCache {
             cover.member = old.member;
             cover.removed = old.removed;
             cover.played = cover.played.max(old.played);
+        } else if let Some(removed) = self.confirmed.get(&cover.album) {
+            cover.member = removed.is_none();
+            cover.removed = *removed;
         }
+        self.reclaim_capacity(std::slice::from_ref(&image))?;
         self.commit(vec![image], now)?;
         self.version += 1;
         Ok(())
@@ -321,7 +363,7 @@ impl ArtCache {
             next[index].bulk = false;
             next[index].played = cover.played.max(played);
             self.retain(&mut next, played);
-            if save_index(&self.root, &next).is_err() {
+            if save_index(&self.root, &next, &self.confirmed).is_err() {
                 return false;
             }
             self.install(next);
@@ -361,7 +403,7 @@ impl ArtCache {
                 file.as_file().sync_all()?;
                 file.persist(path)?;
             }
-            save_index(&self.root, &next)
+            save_index(&self.root, &next, &self.confirmed)
         })();
         if let Err(error) = result {
             for (path, _) in files.into_values() {
@@ -393,6 +435,27 @@ impl ArtCache {
         self.manifest.get_mut().take();
     }
 
+    // A lost JPEG must not force a false full result or eviction of a usable one.
+    // Check the directory only under capacity pressure, never per imported image.
+    fn reclaim_capacity(&mut self, batch: &[LibraryCover]) -> io::Result<()> {
+        let growth: u64 = batch
+            .iter()
+            .map(|image| {
+                let old_size = self.album(&image.cover.album).map_or(0, |old| old.size);
+                image.cover.size.saturating_sub(old_size)
+            })
+            .sum();
+        if self.bytes + growth > self.limit {
+            let mut next = self.covers.clone();
+            next.retain(|cover| cover.present(&self.root));
+            if next.len() != self.covers.len() {
+                save_index(&self.root, &next, &self.confirmed)?;
+                self.install(next);
+            }
+        }
+        Ok(())
+    }
+
     fn retain(&self, covers: &mut Vec<Cover>, now: u64) {
         covers.sort_by_key(Cover::priority);
         let mut bytes = 0;
@@ -412,7 +475,7 @@ impl ArtCache {
             let mut next = self.covers.clone();
             self.retain(&mut next, now);
             // Expired covers must become inaccessible even when the index cannot be written.
-            let _ = save_index(&self.root, &next);
+            let _ = save_index(&self.root, &next, &self.confirmed);
             self.install(next);
         }
     }
@@ -460,10 +523,15 @@ impl ArtCache {
 }
 
 // Unlike small preferences, a library index needs buffered serialization.
-fn save_index(root: &Path, covers: &[Cover]) -> io::Result<()> {
+fn save_index(root: &Path, covers: &[Cover], confirmed: &Confirmed) -> io::Result<()> {
     let mut file = NamedTempFile::new_in(root)?;
     let mut writer = BufWriter::new(&mut file);
-    serde_json::to_writer(&mut writer, covers)?;
+    let index = if confirmed.is_empty() {
+        Index::Covers(covers)
+    } else {
+        Index::Library { covers, confirmed }
+    };
+    serde_json::to_writer(&mut writer, &index)?;
     writer.flush()?;
     drop(writer);
     file.as_file().sync_all()?;
@@ -526,6 +594,64 @@ mod tests {
 
     fn library_art(album: &str, revision: &str) -> super::LibraryCover {
         super::LibraryCover::prepare(album, revision, &png(8)).unwrap()
+    }
+
+    #[test]
+    fn library_cache_late_foreground_admission_inherits_confirmed_membership() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let mut cache = ArtCache::open(root.clone(), DAY, 90).unwrap();
+        // A completed listing can include albums whose images were unavailable during sync.
+        cache
+            .reconcile(&["a".into(), "b".into()].into(), DAY)
+            .unwrap();
+        assert_eq!(cache.stats(), (0, 0));
+        let mut cache = ArtCache::open(root.clone(), 2 * DAY, 90).unwrap();
+        cache
+            .store_selected(library_art("a", "v1"), 2 * DAY)
+            .unwrap();
+        assert!(cache.member("a"));
+        let mut cache = ArtCache::open(root.clone(), 95 * DAY, 90).unwrap();
+        assert!(cache.has_revision("a", "v1"));
+        cache.reconcile(&Default::default(), 96 * DAY).unwrap();
+        cache.reconcile(&Default::default(), 97 * DAY).unwrap();
+        assert_eq!(cache.age_start("a"), Some(96 * DAY));
+        // The first removal also applies if admission itself trails that removal.
+        let mut cache = ArtCache::open(root.clone(), 98 * DAY, 90).unwrap();
+        cache
+            .store_selected(library_art("b", "v1"), 98 * DAY)
+            .unwrap();
+        assert_eq!(cache.age_start("b"), Some(96 * DAY));
+        let mut cache = ArtCache::open(root, 186 * DAY - 1, 90).unwrap();
+        assert!(cache.has_revision("a", "v1"));
+        assert!(cache.has_revision("b", "v1"));
+        cache.prune(186 * DAY, 90, super::MAX_BYTES);
+        assert_eq!(cache.stats(), (0, 0));
+    }
+
+    #[test]
+    fn library_cache_missing_file_frees_capacity_before_bulk_admission() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let mut cache = ArtCache::open(root.clone(), DAY, 90).unwrap();
+        cache
+            .import_batch(vec![library_art("a", "v1"), library_art("b", "v1")], 0, DAY)
+            .unwrap();
+        let stats = cache.stats();
+        cache.prune(DAY, 90, stats.1);
+        let id = cache.album("a").unwrap().id.clone();
+        fs::remove_file(root.join(format!("{id}.jpg"))).unwrap();
+        assert_eq!(cache.ids().len(), 1);
+        let result = cache
+            .import_batch(vec![library_art("c", "v1")], 0, 2 * DAY)
+            .unwrap();
+        assert!(!result.full);
+        assert_eq!(result.imported, 1);
+        assert_eq!(cache.stats(), stats);
+        let cache = ArtCache::open(root, 2 * DAY, 90).unwrap();
+        assert_eq!(cache.stats(), stats);
+        assert!(cache.has_revision("b", "v1"));
+        assert!(cache.has_revision("c", "v1"));
     }
 
     #[test]

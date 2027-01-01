@@ -271,7 +271,7 @@ impl Archive {
         }
         let last = self.last.as_ref()?;
         let start = last.paused_since.unwrap_or(last.played);
-        if (expired(start, days) && !cache.member(album))
+        if expired(cache, album, start, days)
             || cache.touch(album, revision, if play.paused { 0 } else { start })
             || cache.pinned_after(album, sequence)
         {
@@ -281,8 +281,11 @@ impl Archive {
     }
 }
 
-fn expired(played: u64, days: u32) -> bool {
-    now().saturating_sub(played) >= u64::from(days) * 86_400
+fn expired(cache: &ArtCache, album: &str, start: u64, days: u32) -> bool {
+    // A complete listing can start a newer removal window even during the download.
+    // Consult it without turning that date into a play or renewing the pause guard.
+    let anchor = start.max(cache.age_start(album).unwrap_or_default());
+    !cache.member(album) && now().saturating_sub(anchor) >= u64::from(days) * 86_400
 }
 
 pub async fn persist_access(app: App, access: Access) {
@@ -599,7 +602,7 @@ async fn save_play(app: &App, observation: Observation) -> bool {
         let (album, revision) = cover_key(&play.artwork);
         archive.cache.as_mut().is_some_and(|cache| {
             // A superseded observation is handled, not a failed fetch to retry.
-            (expired(start, days) && !cache.member(album))
+            expired(cache, album, start, days)
                 || cache.touch(album, revision, if play.paused { 0 } else { start })
                 || cache.superseded(album, version)
                 || image.is_some_and(|image| {

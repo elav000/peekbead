@@ -813,6 +813,46 @@ async fn library_cache_paused_first_sight_survives_restart_without_renewal_or_re
 }
 
 #[tokio::test]
+async fn library_cache_paused_revision_uses_newer_confirmed_removal() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    fake.play("paused", "v1", true);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    let original = wait_for_cover(&base, "").await;
+    socket.close(None).await.unwrap();
+    task.abort();
+
+    // On day 95 the paused guard inherited the day-1 member's age. A completed
+    // scan then established removal on day 96. A day-97 revision is still eligible.
+    let root = art_root(temp.path());
+    let now = chrono::Utc::now().timestamp();
+    let added = now - 96 * 86_400;
+    let removed = now - 86_400;
+    let index = root.join("index.json");
+    let mut covers: Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    covers[0]["added"] = json!(added);
+    covers[0]["removed"] = json!(removed);
+    std::fs::write(&index, covers.to_string()).unwrap();
+    let path = root.join("last-play.json");
+    let mut last: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    last["paused_since"] = json!(added);
+    std::fs::write(path, last.to_string()).unwrap();
+
+    fake.play("paused", "v2", true);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let _socket = pin_desk(&base).await;
+    wait_for_cover(&base, &original).await;
+    let covers: Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    assert_eq!(covers[0]["revision"], "v2");
+    assert_eq!(covers[0]["removed"], removed);
+    assert_eq!(played(&index), 0);
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 2);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn art_mode_collection() {
     let temp = tempfile::tempdir().unwrap();
     let (fake, _, upstream) = art_server(temp.path()).await;
