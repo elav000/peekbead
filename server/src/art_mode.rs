@@ -162,7 +162,7 @@ struct LastPlay {
 
 struct PendingCover {
     artwork: Artwork,
-    start: u64,
+    paused_since: Option<u64>,
     played: u64,
     version: u64,
 }
@@ -278,8 +278,7 @@ impl Archive {
             self.last = Some(last);
         }
         let last = self.last.as_ref()?;
-        let start = last.paused_since.unwrap_or_default().max(last.played);
-        if expired(cache, album, start, days)
+        if expired(cache, album, last.played, last.paused_since, days)
             || cache.touch(album, revision, last.played)
             || cache.pinned_after(album, sequence)
         {
@@ -287,17 +286,23 @@ impl Archive {
         }
         Some(PendingCover {
             artwork: play.artwork,
-            start,
+            paused_since: last.paused_since,
             played: last.played,
             version: cache.version(),
         })
     }
 }
 
-fn expired(cache: &ArtCache, album: &str, start: u64, days: u32) -> bool {
+fn expired(
+    cache: &ArtCache,
+    album: &str,
+    played: u64,
+    paused_since: Option<u64>,
+    days: u32,
+) -> bool {
     // A complete listing can start a newer removal window even during the download.
     // Consult it without turning that date into a play or renewing the pause guard.
-    let anchor = start.max(cache.age_start(album).unwrap_or_default());
+    let anchor = played.max(paused_since.max(cache.age_start(album)).unwrap_or_default());
     !cache.member(album) && now().saturating_sub(anchor) >= u64::from(days) * 86_400
 }
 
@@ -615,15 +620,13 @@ async fn save_play(app: &App, observation: Observation) -> bool {
         let (album, revision) = cover_key(&pending.artwork);
         archive.cache.as_mut().is_some_and(|cache| {
             // A superseded observation is handled, not a failed fetch to retry.
-            expired(cache, album, pending.start, days)
+            expired(cache, album, pending.played, pending.paused_since, days)
                 || cache.touch(album, revision, pending.played)
                 || cache.superseded(album, pending.version)
                 || image.is_some_and(|image| {
-                    if pending.played == 0 {
-                        cache.store_selected(image, pending.start).is_ok()
-                    } else {
-                        cache.store_played(image, pending.played).is_ok()
-                    }
+                    cache
+                        .store_collected(image, pending.played, pending.paused_since)
+                        .is_ok()
                 })
         })
     })

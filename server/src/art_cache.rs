@@ -298,9 +298,17 @@ impl ArtCache {
         Ok(())
     }
 
-    pub fn store_played(&mut self, mut image: LibraryCover, played: u64) -> io::Result<()> {
+    pub fn store_collected(
+        &mut self,
+        mut image: LibraryCover,
+        played: u64,
+        paused_since: Option<u64>,
+    ) -> io::Result<()> {
+        // After JPEG loss a paused retry may be the only record of a later save.
         image.cover.played = played;
-        self.store_foreground(image, played)
+        image.cover.added = paused_since.unwrap_or_default();
+        let start = image.cover.age_start();
+        self.store_foreground(image, start)
     }
 
     pub fn store_selected(&mut self, mut image: LibraryCover, selected: u64) -> io::Result<()> {
@@ -579,9 +587,10 @@ mod tests {
             bytes: &[u8],
             played: u64,
         ) -> std::io::Result<()> {
-            self.store_played(
+            self.store_collected(
                 super::LibraryCover::prepare(album, revision, bytes)?,
                 played,
+                None,
             )
         }
     }
@@ -637,7 +646,7 @@ mod tests {
         let root = dir.path().to_owned();
         let mut cache = ArtCache::open(root.clone(), DAY, 90).unwrap();
         cache
-            .store_selected(library_art("a", "paused"), DAY)
+            .store_collected(library_art("a", "paused"), 0, Some(DAY))
             .unwrap();
         cache.prune(91 * DAY, 90, super::MAX_BYTES);
         assert_eq!(cache.stats(), (0, 0));
@@ -646,7 +655,7 @@ mod tests {
             .unwrap();
         // The day-93 revision still carries the original day-1 pause guard.
         cache
-            .store_selected(library_art("a", "revised"), DAY)
+            .store_collected(library_art("a", "revised"), 0, Some(DAY))
             .unwrap();
         assert_eq!(cache.age_start("a"), Some(92 * DAY));
         assert_eq!(cache.album("a").unwrap().played, 0);

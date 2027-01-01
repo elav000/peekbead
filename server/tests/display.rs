@@ -813,6 +813,51 @@ async fn library_cache_paused_first_sight_survives_restart_without_renewal_or_re
 }
 
 #[tokio::test]
+async fn library_cache_paused_retry_after_missing_jpeg_restores_both_dates() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    fake.play("paused", "v1", true);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    let original = wait_for_cover(&base, "").await;
+    socket.close(None).await.unwrap();
+    task.abort();
+
+    // Day 91: the day-1 play is expired, but the day-2 manual save is not.
+    // The paused observation is all that survives the missing JPEG on restart.
+    let root = art_root(temp.path());
+    let now = chrono::Utc::now().timestamp();
+    let played = now - 90 * 86_400;
+    let added = now - 89 * 86_400;
+    let path = root.join("last-play.json");
+    let mut last: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    last["played"] = json!(played);
+    last["paused_since"] = json!(added);
+    std::fs::write(path, last.to_string()).unwrap();
+    std::fs::remove_file(root.join(format!("{original}.jpg"))).unwrap();
+
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    let replacement = wait_for_cover(&base, &original).await;
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(root.join("index.json")).unwrap()).unwrap();
+    assert_eq!(saved[0]["played"], played);
+    assert_eq!(saved[0]["added"], added);
+    socket.close(None).await.unwrap();
+    task.abort();
+
+    // Startup pruning must retain the replacement without another download.
+    let (base, task) = kiosk(temp.path(), false).await;
+    assert_eq!(cover_ids(&base).await, [replacement]);
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 2);
+    let prefs = json!({"automatic":false,"intervalSeconds":30,"maxAgeDays":89});
+    assert_eq!(command(&base, "art-mode", prefs).await.status(), 200);
+    assert!(cover_ids(&base).await.is_empty());
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn library_cache_paused_retry_retains_real_play_after_confirmed_removal() {
     let temp = tempfile::tempdir().unwrap();
     let (fake, _, upstream) = art_server(temp.path()).await;
