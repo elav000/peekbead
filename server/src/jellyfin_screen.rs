@@ -138,7 +138,7 @@ impl Jellyfin {
         if self.status != "ready" || self.devices.selected.is_none() {
             return None;
         }
-        Some((self.active()?.clone(), self.devices.playing_art()))
+        Some((self.active()?.clone(), self.devices.selected_play()))
     }
 
     pub fn current_art(&self) -> Option<&Artwork> {

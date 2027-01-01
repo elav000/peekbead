@@ -1,33 +1,44 @@
 use std::{
+    cell::RefCell,
     cmp::Reverse,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
-    io::{self, Cursor, Read, Write},
+    io::{self, BufWriter, Cursor, Read, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use image::{ImageReader, Limits, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-use crate::settings;
-
-pub const MAX_BYTES: u64 = 500_000_000;
+pub const MAX_BYTES: u64 = 2_000_000_000;
 const MAX_IMAGE_BYTES: u64 = 2 * 1024 * 1024;
+pub const IMPORT_BATCH_SIZE: usize = 16;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Cover {
     album: String,
     revision: String,
     id: String,
-    // Only in-flight downloads need to observe imports and successful cache-hit pins.
+    // Only in-flight downloads need to observe foreground selections.
     #[serde(skip)]
     selection: u64,
     // An explicit pin also supersedes playback still queued behind a different album.
     #[serde(skip)]
     pinned_through: u64,
     played: u64,
+    // Older entries have only `played`. New paused or manually saved art can have no play.
+    #[serde(default)]
+    added: u64,
+    #[serde(default)]
+    member: bool,
+    #[serde(default)]
+    removed: Option<u64>,
+    #[serde(default)]
+    bulk: bool,
     size: u64,
     digest: String,
 }
@@ -44,14 +55,67 @@ impl Cover {
             && fs::symlink_metadata(self.path(root))
                 .is_ok_and(|file| file.is_file() && file.len() == self.size)
     }
+
+    fn age_start(&self) -> u64 {
+        self.played.max(self.removed.unwrap_or(self.added))
+    }
+
+    fn expired(&self, now: u64, days: u32) -> bool {
+        !self.member && now.saturating_sub(self.age_start()) >= u64::from(days) * 86_400
+    }
+
+    fn priority(&self) -> (bool, Reverse<u64>, Reverse<u64>) {
+        (
+            self.bulk,
+            Reverse(self.played.max(self.added)),
+            Reverse(self.selection),
+        )
+    }
+}
+
+/// Prepare one image at a time on a blocking worker, outside the archive lock.
+pub struct LibraryCover {
+    cover: Cover,
+    jpeg: Vec<u8>,
+}
+
+impl LibraryCover {
+    pub fn prepare(album: &str, revision: &str, bytes: &[u8]) -> io::Result<Self> {
+        let jpeg = encode_cover(bytes, 800)?;
+        let cover = Cover {
+            album: album.to_owned(),
+            revision: revision.to_owned(),
+            id: Uuid::new_v4().simple().to_string(),
+            selection: 0,
+            pinned_through: 0,
+            played: 0,
+            added: 0,
+            member: false,
+            removed: None,
+            bulk: false,
+            size: jpeg.len() as u64,
+            digest: format!("{:x}", Sha256::digest(&jpeg)),
+        };
+        Ok(Self { cover, jpeg })
+    }
+}
+
+#[derive(Default)]
+pub struct ImportResult {
+    pub imported: usize,
+    pub full: bool,
 }
 
 /// Synchronous store for one connection. Call from a blocking worker, not the async executor.
 pub struct ArtCache {
     root: PathBuf,
     days: u32,
+    limit: u64,
     covers: Vec<Cover>,
+    albums: HashMap<String, usize>,
+    bytes: u64,
     version: u64,
+    manifest: RefCell<Option<(SystemTime, Vec<String>)>>,
 }
 
 impl ArtCache {
@@ -69,7 +133,7 @@ impl ArtCache {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
-        covers.sort_by_key(|cover| Reverse(cover.played));
+        covers.sort_by_key(Cover::priority);
         let count = covers.len();
         let mut albums = HashSet::new();
         let mut files = HashSet::new();
@@ -90,57 +154,133 @@ impl ArtCache {
             }
         }
         if covers.len() != count {
-            settings::save(&index, &covers)?;
+            save_index(&root, &covers)?;
         }
         let mut cache = Self {
             root,
             days,
-            covers,
+            limit: MAX_BYTES,
+            covers: Vec::new(),
+            albums: HashMap::new(),
+            bytes: 0,
             version: 0,
+            manifest: RefCell::default(),
         };
+        cache.install(covers);
         cache.prune(now, days, MAX_BYTES);
         Ok(cache)
     }
 
-    pub fn store(
-        &mut self,
-        album: &str,
-        revision: &str,
-        bytes: &[u8],
-        played: u64,
-    ) -> io::Result<()> {
-        let jpeg = encode_cover(bytes, 800)?;
-        let cover = Cover {
-            album: album.to_owned(),
-            revision: revision.to_owned(),
-            id: Uuid::new_v4().simple().to_string(),
-            selection: self.version + 1,
-            pinned_through: 0,
-            played,
-            size: jpeg.len() as u64,
-            digest: format!("{:x}", Sha256::digest(&jpeg)),
-        };
-        let path = cover.path(&self.root);
-        let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
-        file.write_all(&jpeg)?;
-        file.as_file().sync_all()?;
-        file.persist(&path)?;
+    pub fn stats(&self) -> (usize, u64) {
+        (self.covers.len(), self.bytes)
+    }
 
-        if let Err(error) = self.commit(cover) {
-            let _ = fs::remove_file(path);
-            return Err(error);
+    fn album(&self, album: &str) -> Option<&Cover> {
+        self.albums.get(album).map(|&index| &self.covers[index])
+    }
+
+    pub fn has_revision(&self, album: &str, revision: &str) -> bool {
+        self.album(album)
+            .is_some_and(|cover| cover.revision == revision && cover.present(&self.root))
+    }
+
+    pub fn age_start(&self, album: &str) -> Option<u64> {
+        self.album(album).map(Cover::age_start)
+    }
+
+    pub fn member(&self, album: &str) -> bool {
+        self.album(album).is_some_and(|cover| cover.member)
+    }
+
+    /// `since` is the foreground version before the page request. The caller checks
+    /// generation and cancellation under the archive lock before submitting each batch.
+    pub fn import_batch(
+        &mut self,
+        batch: Vec<LibraryCover>,
+        since: u64,
+        now: u64,
+    ) -> io::Result<ImportResult> {
+        if batch.len() > IMPORT_BATCH_SIZE {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.version += 1;
+        let mut result = ImportResult::default();
+        let mut seen = HashSet::new();
+        let mut bytes = self.bytes;
+        let mut pending = Vec::new();
+        for LibraryCover { mut cover, jpeg } in batch {
+            if !seen.insert(cover.album.clone())
+                || self.superseded(&cover.album, since)
+                || self.has_revision(&cover.album, &cover.revision)
+            {
+                continue;
+            }
+            cover.member = true;
+            cover.bulk = true;
+            cover.added = now;
+            if let Some(old) = self.album(&cover.album) {
+                bytes -= old.size;
+                cover.played = old.played;
+                cover.added = old.added;
+                cover.bulk = old.bulk;
+                cover.selection = old.selection;
+                cover.pinned_through = old.pinned_through;
+            }
+            bytes += cover.size;
+            if bytes > self.limit {
+                result.full = true;
+                break;
+            }
+            pending.push(LibraryCover { cover, jpeg });
+        }
+        result.imported = pending.len();
+        if !pending.is_empty() {
+            self.commit(pending, now)?;
+        }
+        Ok(result)
+    }
+
+    /// Call only after a complete listing. A missing album that was never a member
+    /// keeps its original retention date, as does an already-confirmed removal.
+    pub fn reconcile(&mut self, members: &HashSet<String>, now: u64) -> io::Result<()> {
+        let mut next = self.covers.clone();
+        let mut changed = false;
+        for cover in &mut next {
+            let member = members.contains(&cover.album);
+            if member != cover.member {
+                cover.member = member;
+                cover.removed = (!member).then_some(now);
+                changed = true;
+            }
+        }
+        next.retain(|cover| !cover.expired(now, self.days));
+        if changed || next.len() != self.covers.len() {
+            save_index(&self.root, &next)?;
+            self.install(next);
+        }
         Ok(())
     }
 
-    fn matching(&self, album: &str, revision: &str) -> Option<usize> {
-        let index = self
-            .covers
-            .iter()
-            .position(|cover| cover.album == album && cover.revision == revision)?;
-        self.read(&self.covers[index].id)?;
-        Some(index)
+    pub fn store_played(&mut self, mut image: LibraryCover, played: u64) -> io::Result<()> {
+        image.cover.played = played;
+        self.store_foreground(image, played)
+    }
+
+    pub fn store_selected(&mut self, mut image: LibraryCover, selected: u64) -> io::Result<()> {
+        image.cover.added = selected;
+        self.store_foreground(image, selected)
+    }
+
+    fn store_foreground(&mut self, mut image: LibraryCover, now: u64) -> io::Result<()> {
+        let cover = &mut image.cover;
+        cover.selection = self.version + 1;
+        if let Some(old) = self.album(&cover.album) {
+            cover.member = old.member;
+            cover.removed = old.removed;
+            cover.played = cover.played.max(old.played);
+        }
+        self.commit(vec![image], now)?;
+        self.version += 1;
+        Ok(())
     }
 
     pub fn version(&self) -> u64 {
@@ -149,78 +289,151 @@ impl ArtCache {
 
     pub fn superseded(&self, album: &str, since: u64) -> bool {
         // Eviction is not a competing selection, nor is an import for another album.
-        self.covers
-            .iter()
-            .any(|cover| cover.album == album && cover.selection > since)
+        self.album(album)
+            .is_some_and(|cover| cover.selection > since)
     }
 
     pub fn pinned_after(&self, album: &str, sequence: u64) -> bool {
-        self.covers
-            .iter()
-            .any(|cover| cover.album == album && sequence <= cover.pinned_through)
+        self.album(album)
+            .is_some_and(|cover| sequence <= cover.pinned_through)
     }
 
     pub fn pin_cached(&mut self, album: &str, revision: &str, observations: u64) -> Option<String> {
-        let index = self.matching(album, revision)?;
-        self.version += 1;
-        let cover = &mut self.covers[index];
-        cover.selection = self.version;
+        if !self.touch(album, revision, 0) {
+            return None;
+        }
+        let cover = &mut self.covers[self.albums[album]];
         cover.pinned_through = observations;
         Some(cover.id.clone())
     }
 
+    // Zero promotes an existing selection without manufacturing a playback event.
     pub fn touch(&mut self, album: &str, revision: &str, played: u64) -> bool {
-        let Some(index) = self.matching(album, revision) else {
+        let Some(&index) = self.albums.get(album) else {
             return false;
         };
         let cover = &self.covers[index];
-        if played <= cover.played {
-            return true;
+        if cover.revision != revision || self.read_cover(cover).is_none() {
+            return false;
         }
-        let mut renewed = cover.clone();
-        renewed.played = played;
-        self.commit(renewed).is_ok()
+        if cover.bulk || played > cover.played {
+            let mut next = self.covers.clone();
+            next[index].bulk = false;
+            next[index].played = cover.played.max(played);
+            self.retain(&mut next, played);
+            if save_index(&self.root, &next).is_err() {
+                return false;
+            }
+            self.install(next);
+        }
+        self.version += 1;
+        self.covers[self.albums[album]].selection = self.version;
+        true
     }
 
-    fn commit(&mut self, cover: Cover) -> io::Result<()> {
-        let played = cover.played;
+    fn commit(&mut self, pending: Vec<LibraryCover>, now: u64) -> io::Result<()> {
         let mut next = self.covers.clone();
-        let replaced = next
-            .iter()
-            .position(|old| old.album == cover.album)
-            .map(|index| next.remove(index))
-            .filter(|old| old.id != cover.id);
-        next.insert(0, cover);
-        next.sort_by_key(|cover| Reverse(cover.played));
-        let removed = next.split_off(retained_count(&next, played, self.days, MAX_BYTES));
-        // Keep the previous revision usable until the new index is committed.
-        settings::save(&self.root.join("index.json"), &next)?;
-        for old in removed.into_iter().chain(replaced) {
-            let _ = fs::remove_file(old.path(&self.root));
+        let mut files = HashMap::with_capacity(pending.len());
+        for LibraryCover { cover, jpeg } in pending {
+            files.insert(cover.id.clone(), (cover.path(&self.root), jpeg));
+            if let Some(&index) = self.albums.get(&cover.album) {
+                next[index] = cover;
+            } else {
+                next.push(cover);
+            }
         }
-        self.covers = next;
+        self.retain(&mut next, now);
+        // A foreground image can itself lose to newer selections at capacity. Never
+        // publish an unreferenced JPEG or drop the previous revision in that case.
+        if next
+            .iter()
+            .filter(|cover| files.contains_key(&cover.id))
+            .count()
+            != files.len()
+        {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        // Keep the previous revisions usable until every image and the index are durable.
+        let result = (|| {
+            for (path, jpeg) in files.values() {
+                let mut file = NamedTempFile::new_in(&self.root)?;
+                file.write_all(jpeg)?;
+                file.as_file().sync_all()?;
+                file.persist(path)?;
+            }
+            save_index(&self.root, &next)
+        })();
+        if let Err(error) = result {
+            for (path, _) in files.into_values() {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error);
+        }
+        self.install(next);
         Ok(())
+    }
+
+    fn install(&mut self, next: Vec<Cover>) {
+        self.albums = next
+            .iter()
+            .enumerate()
+            .map(|(index, cover)| (cover.album.clone(), index))
+            .collect();
+        for old in &self.covers {
+            if self
+                .albums
+                .get(&old.album)
+                .is_none_or(|&index| next[index].id != old.id)
+            {
+                let _ = fs::remove_file(old.path(&self.root));
+            }
+        }
+        self.bytes = next.iter().map(|cover| cover.size).sum();
+        self.covers = next;
+        self.manifest.get_mut().take();
+    }
+
+    fn retain(&self, covers: &mut Vec<Cover>, now: u64) {
+        covers.sort_by_key(Cover::priority);
+        let mut bytes = 0;
+        covers.retain(|cover| {
+            if cover.expired(now, self.days) {
+                return false;
+            }
+            bytes += cover.size;
+            bytes <= self.limit
+        });
     }
 
     pub fn prune(&mut self, now: u64, days: u32, limit: u64) {
         self.days = days;
-        let keep = retained_count(&self.covers, now, days, limit.min(MAX_BYTES));
-        if keep < self.covers.len() {
+        self.limit = limit.min(MAX_BYTES);
+        if self.bytes > self.limit || self.covers.iter().any(|cover| cover.expired(now, days)) {
+            let mut next = self.covers.clone();
+            self.retain(&mut next, now);
             // Expired covers must become inaccessible even when the index cannot be written.
-            let removed = self.covers.split_off(keep);
-            let _ = settings::save(&self.root.join("index.json"), &self.covers);
-            for cover in removed {
-                let _ = fs::remove_file(cover.path(&self.root));
-            }
+            let _ = save_index(&self.root, &next);
+            self.install(next);
         }
     }
 
     pub fn ids(&self) -> Vec<String> {
-        self.covers
+        // Unlinks change the directory timestamp. A failed read also invalidates the
+        // manifest (including on filesystems with coarse directory timestamps).
+        let modified = fs::metadata(&self.root).and_then(|dir| dir.modified()).ok();
+        if let Some((saved, ids)) = self.manifest.borrow().as_ref()
+            && Some(*saved) == modified
+        {
+            return ids.clone();
+        }
+        let ids: Vec<_> = self
+            .covers
             .iter()
             .filter(|cover| cover.present(&self.root))
             .map(|cover| cover.id.clone())
-            .collect()
+            .collect();
+        *self.manifest.borrow_mut() = modified.map(|stamp| (stamp, ids.clone()));
+        ids
     }
 
     pub fn thumbnail(&self, id: &str) -> Option<Vec<u8>> {
@@ -228,8 +441,12 @@ impl ArtCache {
     }
 
     pub fn read(&self, id: &str) -> Option<Vec<u8>> {
-        let cover = self.covers.iter().find(|cover| cover.id == id)?;
+        self.read_cover(self.covers.iter().find(|cover| cover.id == id)?)
+    }
+
+    fn read_cover(&self, cover: &Cover) -> Option<Vec<u8>> {
         if !cover.present(&self.root) {
+            self.manifest.borrow_mut().take();
             return None;
         }
         let mut bytes = Vec::new();
@@ -242,16 +459,16 @@ impl ArtCache {
     }
 }
 
-// Newest first: once either bound is reached, all remaining covers are evicted.
-fn retained_count(covers: &[Cover], now: u64, days: u32, limit: u64) -> usize {
-    let mut total = 0;
-    covers
-        .iter()
-        .take_while(|cover| {
-            total += cover.size;
-            total <= limit && now.saturating_sub(cover.played) < u64::from(days) * 86_400
-        })
-        .count()
+// Unlike small preferences, a library index needs buffered serialization.
+fn save_index(root: &Path, covers: &[Cover]) -> io::Result<()> {
+    let mut file = NamedTempFile::new_in(root)?;
+    let mut writer = BufWriter::new(&mut file);
+    serde_json::to_writer(&mut writer, covers)?;
+    writer.flush()?;
+    drop(writer);
+    file.as_file().sync_all()?;
+    file.persist(root.join("index.json"))?;
+    Ok(())
 }
 
 fn encode_cover(bytes: &[u8], side: u32) -> io::Result<Vec<u8>> {
@@ -284,12 +501,178 @@ mod tests {
 
     const DAY: u64 = 86_400;
 
+    impl ArtCache {
+        fn store(
+            &mut self,
+            album: &str,
+            revision: &str,
+            bytes: &[u8],
+            played: u64,
+        ) -> std::io::Result<()> {
+            self.store_played(
+                super::LibraryCover::prepare(album, revision, bytes)?,
+                played,
+            )
+        }
+    }
+
     fn png(width: u32) -> Vec<u8> {
         let mut data = Cursor::new(Vec::new());
         RgbImage::new(width, 8)
             .write_to(&mut data, ImageFormat::Png)
             .unwrap();
         data.into_inner()
+    }
+
+    fn library_art(album: &str, revision: &str) -> super::LibraryCover {
+        super::LibraryCover::prepare(album, revision, &png(8)).unwrap()
+    }
+
+    #[test]
+    fn library_cache_members_and_first_confirmed_absence_survive_restart() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let mut cache = ArtCache::open(root.clone(), DAY, 90).unwrap();
+        cache.store("a", "v1", &png(8), DAY).unwrap();
+        cache.reconcile(&["a".into()].into(), 2 * DAY).unwrap();
+        cache
+            .import_batch(
+                vec![library_art("a", "v2"), library_art("b", "v1")],
+                cache.version(),
+                3 * DAY,
+            )
+            .unwrap();
+        let mut cache = ArtCache::open(root.clone(), 91 * DAY, 90).unwrap();
+        assert!(cache.has_revision("a", "v2"));
+        assert!(cache.has_revision("b", "v1"));
+        assert_eq!(
+            cache
+                .covers
+                .iter()
+                .find(|row| row.album == "a")
+                .unwrap()
+                .played,
+            DAY
+        );
+        cache.reconcile(&Default::default(), 92 * DAY).unwrap();
+        assert!(cache.touch("b", "v1", 100 * DAY));
+        let mut cache = ArtCache::open(root.clone(), 101 * DAY, 90).unwrap();
+        cache.reconcile(&Default::default(), 182 * DAY - 1).unwrap();
+        assert_eq!(cache.stats().0, 2);
+        cache.reconcile(&Default::default(), 182 * DAY).unwrap();
+        assert!(!cache.has_revision("a", "v2"));
+        assert!(cache.has_revision("b", "v1"));
+        assert_eq!(ArtCache::open(root, 190 * DAY, 90).unwrap().stats(), (0, 0));
+    }
+
+    #[test]
+    fn library_cache_bulk_stops_at_cap_and_foreground_hits_outrank_bulk() {
+        assert_eq!(super::MAX_BYTES, 2_000_000_000);
+        let dir = tempdir().unwrap();
+        let mut cache = ArtCache::open(dir.path().to_owned(), DAY, 90).unwrap();
+        cache
+            .import_batch(vec![library_art("a", "v1"), library_art("b", "v1")], 0, DAY)
+            .unwrap();
+        let (count, bytes) = cache.stats();
+        assert_eq!(count, 2);
+        cache.prune(DAY, 90, bytes);
+        let ids = cache.ids();
+        let result = cache
+            .import_batch(vec![library_art("c", "v1")], cache.version(), DAY)
+            .unwrap();
+        assert!(result.full);
+        assert_eq!(result.imported, 0);
+        assert_eq!(cache.ids(), ids);
+        let version = cache.version();
+        cache.pin_cached("a", "v1", 3).unwrap();
+        cache
+            .import_batch(vec![library_art("a", "stale")], version, DAY)
+            .unwrap();
+        assert!(cache.has_revision("a", "v1"));
+        cache.store("c", "v1", &png(8), 2 * DAY).unwrap();
+        assert_eq!(cache.stats(), (2, bytes));
+        assert!(cache.has_revision("a", "v1"));
+        assert!(cache.has_revision("c", "v1"));
+        assert!(!cache.has_revision("b", "v1"));
+    }
+
+    #[test]
+    fn library_cache_foreground_at_capacity_does_not_orphan_dropped_files() {
+        let dir = tempdir().unwrap();
+        let mut cache = ArtCache::open(dir.path().to_owned(), DAY, 90).unwrap();
+        cache.store("a", "v1", &png(8), DAY).unwrap();
+        let bytes = cache.stats().1;
+        cache.prune(DAY, 90, bytes);
+        cache.store_selected(library_art("b", "v1"), DAY).unwrap();
+        assert!(cache.has_revision("b", "v1"));
+        assert_eq!(cache.stats(), (1, bytes));
+        assert!(cache.store("b", "v2", &png(512), 2 * DAY).is_err());
+        assert!(cache.has_revision("b", "v1"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn library_cache_old_index_stays_readable_and_rejoining_clears_absence() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let mut cache = ArtCache::open(root.clone(), DAY, 90).unwrap();
+        cache.store("a", "v1", &png(8), DAY).unwrap();
+        let index = root.join("index.json");
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        for key in ["added", "member", "removed", "bulk"] {
+            legacy[0].as_object_mut().unwrap().remove(key);
+        }
+        fs::write(index, legacy.to_string()).unwrap();
+        let mut cache = ArtCache::open(root, 2 * DAY, 90).unwrap();
+        assert!(cache.has_revision("a", "v1"));
+        let members = ["a".into()].into();
+        cache.reconcile(&members, 3 * DAY).unwrap();
+        cache.reconcile(&Default::default(), 4 * DAY).unwrap();
+        cache.reconcile(&members, 5 * DAY).unwrap();
+        cache.reconcile(&Default::default(), 6 * DAY).unwrap();
+        cache.prune(96 * DAY - 1, 90, super::MAX_BYTES);
+        assert!(cache.has_revision("a", "v1"));
+        cache.prune(96 * DAY, 90, super::MAX_BYTES);
+        assert_eq!(cache.stats(), (0, 0));
+    }
+
+    #[test]
+    fn library_cache_atomic_batch_and_manifest_file_loss() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let mut cache = ArtCache::open(root.clone(), DAY, 90).unwrap();
+        assert!(super::LibraryCover::prepare("a", "broken", b"bad").is_err());
+        let result = cache
+            .import_batch(
+                vec![
+                    library_art("a", "v1"),
+                    library_art("a", "v1"),
+                    library_art("b", "v1"),
+                ],
+                0,
+                DAY,
+            )
+            .unwrap();
+        assert_eq!(result.imported, 2);
+        let ids = cache.ids();
+        assert_eq!(cache.ids(), ids);
+        fs::remove_file(root.join(format!("{}.jpg", ids[0]))).unwrap();
+        assert_eq!(cache.ids(), &ids[1..]);
+        fs::remove_file(root.join("index.json")).unwrap();
+        fs::create_dir(root.join("index.json")).unwrap();
+        assert!(
+            cache
+                .import_batch(
+                    vec![library_art("a", "v2"), library_art("b", "v2")],
+                    cache.version(),
+                    2 * DAY
+                )
+                .is_err()
+        );
+        assert_eq!(cache.ids(), &ids[1..]);
+        assert!(cache.read(&ids[1]).is_some());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
     }
 
     #[test]

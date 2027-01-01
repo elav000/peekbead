@@ -17,6 +17,7 @@ pub type Artwork = Vec<(String, Option<String>)>;
 pub struct Play {
     pub identity: String,
     pub artwork: Artwork,
+    pub paused: bool,
 }
 
 // Album first, otherwise the item's own image. A fallback track ID changes between
@@ -457,14 +458,12 @@ impl Devices {
         }
     }
 
-    pub fn playing_art(&self) -> Option<Play> {
+    pub fn selected_play(&self) -> Option<Play> {
         let row = self.selected()?;
-        if row.state != "playing" {
-            return None;
-        }
         Some(Play {
             identity: json!([self.selected, row.sample.0, row.sample.1]).to_string(),
-            artwork: self.artwork()?.clone(),
+            artwork: self.current_art()?.clone(),
+            paused: row.state == "paused",
         })
     }
 

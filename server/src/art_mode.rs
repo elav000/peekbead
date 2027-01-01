@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     ApiError, ApiResult, App,
-    art_cache::{ArtCache, MAX_BYTES},
+    art_cache::{ArtCache, LibraryCover, MAX_BYTES},
     jellyfin::{ArtworkError, Connection},
     playback::{Artwork, Play, cover_key},
     settings,
@@ -156,6 +156,8 @@ fn now() -> u64 {
 struct LastPlay {
     identity: String,
     played: u64,
+    #[serde(default)]
+    paused_since: Option<u64>,
 }
 
 // All archive operations run on blocking workers. Lock the archive before briefly checking
@@ -222,33 +224,60 @@ impl Archive {
     ) -> Option<(Play, u64, u64)> {
         let path = self.root.join("last-play.json");
         let Some(play) = play else {
-            if self.last.take().is_some() {
+            // A transient offline report must not reset an old pause's expiry guard.
+            if self
+                .last
+                .as_ref()
+                .is_some_and(|last| last.paused_since.is_none())
+            {
+                self.last = None;
                 let _ = fs::remove_file(path);
             }
             return None;
         };
+        let (album, revision) = cover_key(&play.artwork);
+        let cache = self.cache.as_mut()?;
+        // A paused selection is album-scoped: a new session or track must not resurrect
+        // an expired cover. A real play is still keyed by device, session and track.
+        let identity = if play.paused { album } else { &play.identity };
         if self
             .last
             .as_ref()
-            .is_none_or(|last| last.identity != play.identity)
+            .is_none_or(|last| last.identity != identity)
         {
-            let last = LastPlay {
-                identity: play.identity.clone(),
-                played: observed,
+            let previous = self
+                .last
+                .as_ref()
+                .filter(|last| last.identity == play.identity);
+            let last = if play.paused {
+                let start = cache
+                    .age_start(album)
+                    .or_else(|| previous.map(|last| last.played))
+                    .unwrap_or(observed);
+                LastPlay {
+                    identity: identity.to_owned(),
+                    played: previous.map_or(0, |last| last.played),
+                    paused_since: Some(start),
+                }
+            } else {
+                LastPlay {
+                    identity: identity.to_owned(),
+                    played: observed,
+                    paused_since: None,
+                }
             };
             let _ = settings::save(&path, &last);
             self.last = Some(last);
         }
-        let played = self.last.as_ref()?.played;
-        let (album, revision) = cover_key(&play.artwork);
-        let cache = self.cache.as_mut()?;
-        if expired(played, days)
-            || cache.touch(album, revision, played)
+        let last = self.last.as_ref()?;
+        let start = last.paused_since.unwrap_or(last.played);
+        if (expired(start, days) && !cache.member(album))
+            || cache.touch(album, revision, if play.paused { 0 } else { start })
             || cache.pinned_after(album, sequence)
         {
             return None;
         }
-        Some((play, played, cache.version()))
+        Some((play, start, cache.version()))
     }
 }
 
@@ -466,6 +495,17 @@ struct Pin<'a> {
     generation: &'a str,
 }
 
+// Do the expensive decode before taking the archive lock and rechecking generation.
+async fn prepare_cover(artwork: &Artwork, bytes: Vec<u8>) -> Option<LibraryCover> {
+    let artwork = artwork.clone();
+    spawn_blocking(move || {
+        let (album, revision) = cover_key(&artwork);
+        LibraryCover::prepare(album, revision, &bytes).ok()
+    })
+    .await
+    .ok()?
+}
+
 pub async fn pin(app: &App, payload: &Value) -> ApiResult {
     let Pin { id, generation } =
         Pin::deserialize(payload).map_err(|_| "Expected an album ID and generation.")?;
@@ -505,6 +545,7 @@ pub async fn pin(app: &App, payload: &Value) -> ApiResult {
     }
     let result = connection.artwork(&app.client, &artwork).await;
     let (bytes, _) = check_response(app, generation, result).await?;
+    let image = prepare_cover(&artwork, bytes).await;
     let id = with_archive(app, generation, move |archive, _, observations| {
         let (album, revision) = cover_key(&artwork);
         let failed = || ApiError::upstream("Could not save the album cover.");
@@ -520,7 +561,7 @@ pub async fn pin(app: &App, payload: &Value) -> ApiResult {
             ));
         }
         cache
-            .store(album, revision, &bytes, selected)
+            .store_selected(image.ok_or_else(failed)?, selected)
             .map_err(|_| failed())?;
         cache
             .pin_cached(album, revision, observations)
@@ -546,22 +587,29 @@ async fn save_play(app: &App, observation: Observation) -> bool {
     let Some(pending) = pending else {
         return false;
     };
-    let Some((play, played, version)) = pending else {
+    let Some((play, start, version)) = pending else {
         return true;
     };
     let result = connection.artwork(&app.client, &play.artwork).await;
     let Ok((bytes, _)) = check_response(app, &generation, result).await else {
         return false;
     };
+    let image = prepare_cover(&play.artwork, bytes).await;
     with_archive(app, &generation, move |archive, days, _| {
         let (album, revision) = cover_key(&play.artwork);
-        expired(played, days)
-            || archive.cache.as_mut().is_some_and(|cache| {
-                // A superseded observation is handled, not a failed fetch to retry.
-                cache.touch(album, revision, played)
-                    || cache.superseded(album, version)
-                    || cache.store(album, revision, &bytes, played).is_ok()
-            })
+        archive.cache.as_mut().is_some_and(|cache| {
+            // A superseded observation is handled, not a failed fetch to retry.
+            (expired(start, days) && !cache.member(album))
+                || cache.touch(album, revision, if play.paused { 0 } else { start })
+                || cache.superseded(album, version)
+                || image.is_some_and(|image| {
+                    if play.paused {
+                        cache.store_selected(image, start).is_ok()
+                    } else {
+                        cache.store_played(image, start).is_ok()
+                    }
+                })
+        })
     })
     .await
     .unwrap_or(false)

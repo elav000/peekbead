@@ -757,6 +757,62 @@ fn played(index: &Path) -> u64 {
 }
 
 #[tokio::test]
+async fn library_cache_paused_first_sight_survives_restart_without_renewal_or_resurrection() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    fake.play("paused", "v1", true);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    wait_for_cover(&base, "").await;
+    let paused_ids = cover_ids(&base).await;
+    assert_eq!(paused_ids.len(), 1);
+    let root = art_root(temp.path());
+    let index = root.join("index.json");
+    let initial = std::fs::read(&index).unwrap();
+    assert_eq!(played(&index), 0);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    repoll(&mut socket, "ready").await;
+    assert_eq!(cover_ids(&base).await, paused_ids);
+    assert_eq!(std::fs::read(&index).unwrap(), initial);
+    socket.close(None).await.unwrap();
+    task.abort();
+
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    repoll(&mut socket, "ready").await;
+    assert_eq!(cover_ids(&base).await, paused_ids);
+    assert_eq!(std::fs::read(&index).unwrap(), initial);
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 1);
+    socket.close(None).await.unwrap();
+    task.abort();
+
+    // Advance the age of the same paused observation and its cached cover past expiry.
+    let past = chrono::Utc::now().timestamp() - 91 * 86_400;
+    let mut data: Value = serde_json::from_slice(&initial).unwrap();
+    data[0]["added"] = json!(past);
+    std::fs::write(&index, data.to_string()).unwrap();
+    let path = root.join("last-play.json");
+    let mut last: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    last["paused_since"] = json!(past);
+    std::fs::write(&path, last.to_string()).unwrap();
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    repoll(&mut socket, "ready").await;
+    // A delayed resume is a barrier for all previous paused observations.
+    fake.play("paused", "delayed", false);
+    repoll(&mut socket, "ready").await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    assert!(cover_ids(&base).await.is_empty());
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 2);
+    fake.release.notify_one();
+    wait_for_cover(&base, "").await;
+    assert!(played(&index) > 0);
+    assert_eq!(fake.playback.load(Ordering::Relaxed), 0);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn art_mode_collection() {
     let temp = tempfile::tempdir().unwrap();
     let (fake, _, upstream) = art_server(temp.path()).await;
@@ -1424,13 +1480,14 @@ async fn art_picker_can_pin_paused_current_and_live_art_401_blocks_the_cache() {
     let mut socket = pin_desk(&base).await;
     let state = repoll(&mut socket, "ready").await;
     let generation = &state["artMode"]["generation"];
-    assert!(cover_ids(&base).await.is_empty());
+    let collected = wait_for_cover(&base, "").await;
     let pinned: Value = pin_art(&base, generation, "current")
         .await
         .json()
         .await
         .unwrap();
-    assert_eq!(pinned, json!({"id":cover_ids(&base).await[0]}));
+    assert_eq!(pinned, json!({"id":collected}));
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 1);
     assert_eq!(fake.playback.load(Ordering::Relaxed), 0);
     let live = |s: &Value| {
         format!(
@@ -1438,10 +1495,14 @@ async fn art_picker_can_pin_paused_current_and_live_art_401_blocks_the_cache() {
             s["devices"][0]["playback"]["artworkUrl"].as_str().unwrap()
         )
     };
+    // Keep collection busy so only the live artwork endpoint can see the 401.
+    fake.play("other", "delayed", false);
+    repoll(&mut socket, "ready").await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
     fake.play("paused", "unauthorized", true);
     let next = repoll(&mut socket, "ready").await;
     assert_eq!(reqwest::get(live(&state)).await.unwrap().status(), 404);
-    assert_eq!(fake.requests.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 2);
     assert_eq!(reqwest::get(live(&next)).await.unwrap().status(), 404);
     assert_eq!(art_get(&base, "").await.status(), 403);
     snapshot(&mut socket, ART_WAIT, |s| {
@@ -1465,7 +1526,10 @@ async fn art_picker_queued_collector_cannot_replace_cache_hit_pin() {
 async fn pin_with_queued_play(cached: bool) {
     let temp = tempfile::tempdir().unwrap();
     let (fake, _, upstream) = art_server(temp.path()).await;
-    fake.play("b", "v2", !cached);
+    fake.play("b", "v2", false);
+    if !cached {
+        fake.session.lock().unwrap()[0]["NowPlayingItem"]["Type"] = json!("Movie");
+    }
     let (base, task) = kiosk(temp.path(), false).await;
     let mut socket = pin_desk(&base).await;
     let original = if cached {
@@ -1548,7 +1612,7 @@ async fn pin_during_collection(initial: Option<&str>, new_revision: Option<&str>
     };
     timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
     if let Some(revision) = new_revision {
-        // Pause so the collector cannot repair a stale write before we check the pin.
+        // This observation queues behind the outstanding collection; the pin must win.
         fake.play("playing", revision, true);
     }
     let state = repoll(&mut socket, "ready").await;
