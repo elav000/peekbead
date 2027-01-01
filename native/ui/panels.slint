@@ -1,5 +1,6 @@
 import { AboutSlint, CheckBox, ComboBox, LineEdit, ScrollView, Slider } from "std-widgets.slint";
 import { ArtPicker, ArtSettings } from "art-picker.slint";
+import { TouchSettings, LibrarySettings, DisplaySettings } from "touch-settings.slint";
 import { Colors } from "colors.slint";
 import { Action, Label, Note } from "widgets.slint";
 
@@ -70,6 +71,7 @@ export component Panels inherits Rectangle {
     private property <string> title: key == "devices" ? "Playback devices" : key == "modules" ? "Modules"
         : key == "art" || key == "art-mode" ? "Art Mode" : key == "albums" ? "Choose an album"
         : key == "art-search" || key == "art-results" ? "Search Jellyfin"
+        : key == "library" ? "Artwork Library" : key == "display" ? "Display"
         : key == "theme" ? "Theme" : key == "layout" ? "Layout" : key == "cover" ? "Album cover"
         : key == "scroll" ? "Title scrolling" : key == "glance" ? "Clock & weather" : key == "jellyfin" ? "Jellyfin"
         : key == "connection" ? "Jellyfin connection" : key == "updates" ? "Jellyfin updates"
@@ -126,12 +128,26 @@ export component Panels inherits Rectangle {
                     }
                     if root.key == "settings": VerticalLayout {
                         spacing: 8px;
-                        Action { label: "Theme"; activated => { Dashboard.navigate("theme"); } }
-                        Action { label: "Layout"; activated => { Dashboard.navigate("layout"); } }
-                        Action { label: "Album cover"; activated => { Dashboard.navigate("cover"); } }
-                        Action { label: "Art Mode"; activated => { Dashboard.navigate("art-mode"); } }
-                        Action { label: "Title scrolling"; activated => { Dashboard.navigate("scroll"); } }
-                        Action { label: "Clock & weather"; activated => { Dashboard.navigate("glance"); } }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            if TouchSettings.supported: Action { label: "Display"; activated => { Dashboard.navigate("display"); } }
+                            Action { label: "Artwork Library"; activated => { Dashboard.navigate("library"); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Action { label: "Theme"; activated => { Dashboard.navigate("theme"); } }
+                            Action { label: "Layout"; activated => { Dashboard.navigate("layout"); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Action { label: "Album cover"; activated => { Dashboard.navigate("cover"); } }
+                            Action { label: "Art Mode"; activated => { Dashboard.navigate("art-mode"); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Action { label: "Title scrolling"; activated => { Dashboard.navigate("scroll"); } }
+                            Action { label: "Clock & weather"; activated => { Dashboard.navigate("glance"); } }
+                        }
                         Action { label: "Jellyfin"; activated => { Dashboard.navigate("jellyfin"); } }
                     }
                     if root.key == "modules": VerticalLayout {
@@ -149,6 +165,12 @@ export component Panels inherits Rectangle {
                         Action { label: "Art Mode"; activated => { Dashboard.navigate("art"); } }
                         Action { label: "Manage services"; activated => { Dashboard.navigate("service-settings"); } }
                     }
+                    if root.key == "library": LibrarySettings {
+                        enabled: Dashboard.online && !Dashboard.sending;
+                        send(action, a, b, c) => { Dashboard.send(action, a, b, c); }
+                    }
+                    if root.key == "display" && TouchSettings.supported: DisplaySettings {}
+                    if root.key == "display" && !TouchSettings.supported: Note { text: "Display brightness unavailable."; }
                     if root.key == "art-mode": ArtSettings {
                         enabled: Dashboard.online && !Dashboard.sending;
                         save(a, b, c) => { Dashboard.send("art-mode", a, b, c); }

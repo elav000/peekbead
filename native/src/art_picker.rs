@@ -558,8 +558,13 @@ mod art_mode_native {
             .sync(&app, &snapshot("playing", "a"), Duration::from_secs(600));
         assert!(art.get_active());
         assert_eq!(state.art.borrow().frame.current(), Some("saved"));
+        assert!(crate::current_view(&app).art_visible);
+        app.set_visible_view(false);
+        assert!(!crate::current_view(&app).art_visible);
+        app.set_visible_view(true);
         capture(&app, "art-pinned.png");
         tap(&app, LogicalPosition::new(400., 418.));
+        assert!(!crate::current_view(&app).art_visible);
         assert!(!art.get_active());
         let commands = commands.borrow();
         assert_eq!(commands.len(), 0);
@@ -797,6 +802,111 @@ mod art_mode_native {
         );
         assert!(jobs.borrow().is_none());
         assert!(!controller.borrow().frame.active());
+    }
+
+    #[test]
+    fn library_display_settings_touch_and_snapshot_drafts_at_800_by_480() {
+        let app = touchscreen();
+        let (tx, _) = watch::channel(None);
+        let _state = crate::DisplayState::new(&app, tx);
+        let dashboard = app.global::<Dashboard>();
+        let commands = Rc::new(RefCell::new(Vec::new()));
+        let log = commands.clone();
+        dashboard.on_send(move |action, a, b, c| {
+            log.borrow_mut()
+                .push(dashboard::command(&action, &a, &b, &c).unwrap());
+        });
+        let mut data = json!({"status":"ready", "artMode":{"available":true,"generation":"alpha","intervalSeconds":180},
+            "artLibrary":{"automatic":true,"collectPlaying":true,"count":12,"bytes":32000000,"limitBytes":2000000000,
+                "lastSync":1750000000,"state":"partial","processed":14,"total":20,"failed":2},"brightness":null});
+        let sync = |data: &serde_json::Value| {
+            dashboard::sync(&app, &serde_json::from_value(data.clone()).unwrap())
+        };
+        sync(&data);
+        app.show().unwrap();
+        press(&app, "Display menu");
+        press(&app, "Settings");
+        assert!(
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&app, "Display")
+                .next()
+                .is_none()
+        );
+        data["brightness"] = json!({"normal":40,"artEnabled":false,"art":50,"nightEnabled":false,"night":15,
+            "start":"22:00","end":"07:00","effective":40,"error":null});
+        sync(&data);
+        press(&app, "Artwork Library");
+        capture(&app, "library.png");
+        press(&app, "Automatic sync: On");
+        assert_eq!(
+            commands.borrow_mut().pop().unwrap().payload,
+            json!({"action":"configure","generation":"alpha","automatic":false,"collectPlaying":true})
+        );
+        press(&app, "Sync now");
+        assert_eq!(
+            commands.borrow_mut().pop().unwrap().payload,
+            json!({"action":"sync","generation":"alpha"})
+        );
+        press(&app, "Clear cache");
+        assert!(commands.borrow().is_empty());
+        capture(&app, "confirm.png");
+        data["artMode"]["generation"] = json!("next");
+        sync(&data);
+        press(&app, "Clear cache");
+        press(&app, "Confirm clear");
+        let clear = commands.borrow_mut().pop().unwrap();
+        assert_eq!(clear.endpoint, "art-library");
+        assert_eq!(clear.payload, json!({"action":"clear","generation":"next"}));
+        press(&app, "Back");
+        press(&app, "Display");
+        capture(&app, "display.png");
+        let normal = i_slint_backend_testing::ElementHandle::find_by_accessible_label(
+            &app,
+            "Normal brightness",
+        )
+        .next()
+        .unwrap();
+        let at = normal.absolute_position();
+        tap(
+            &app,
+            LogicalPosition::new(
+                at.x + normal.size().width * 0.8,
+                at.y + normal.size().height / 2.,
+            ),
+        );
+        assert!(app.global::<crate::TouchSettings>().get_draft().normal > 70);
+        press(&app, "25%");
+        assert_eq!(normal.accessible_value().unwrap(), "25");
+        let command = crate::touch_settings::take_brightness(&app).unwrap();
+        assert_eq!(command.endpoint, "brightness");
+        assert_eq!(
+            command.payload,
+            json!({"normal":25,"artEnabled":false,"art":50,"nightEnabled":false,"night":15,"start":"22:00","end":"07:00"})
+        );
+        press(&app, "Start hour +");
+        press(&app, "End minute −");
+        press(&app, "Art Mode: Off");
+        press(&app, "Night cap: Off");
+        sync(&data);
+        capture(&app, "display-edits.png");
+        assert_eq!(
+            crate::touch_settings::take_brightness(&app)
+                .unwrap()
+                .payload,
+            json!({"normal":25,"artEnabled":true,"art":50,"nightEnabled":true,"night":15,"start":"23:00","end":"07:59"})
+        );
+        assert_eq!(app.global::<Art>().get_interval(), 180);
+        data["brightness"]["start"] = json!("06:00");
+        sync(&data);
+        press(&app, "Start hour +");
+        sync(&data);
+        assert!(crate::touch_settings::take_brightness(&app).is_none());
+        press(&app, "Start minute +");
+        let attempt = crate::touch_settings::take_brightness(&app).unwrap();
+        assert_eq!(attempt.payload["start"], "07:01");
+        dashboard::command_finished(&app, attempt, Err("Save failed".into()));
+        let settings = app.global::<crate::TouchSettings>();
+        assert_eq!(settings.get_draft(), settings.get_saved());
+        assert_eq!(dashboard.get_notice(), "Save failed");
     }
 
     #[test]

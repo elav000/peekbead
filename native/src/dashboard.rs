@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::{
-    Art, CityRow, Colors, Dashboard, DeviceRow, Named, NowPlaying, ServiceRow,
+    Art, CityRow, Colors, Dashboard, DeviceRow, Named, NowPlaying, ServiceRow, TouchSettings,
     backend::{City, Command, Snapshot},
 };
 
@@ -22,6 +22,7 @@ fn set_rows<T: Clone + PartialEq + 'static>(
 pub fn sync(window: &NowPlaying, snapshot: &Snapshot) {
     let dashboard = window.global::<Dashboard>();
     dashboard.set_online(!snapshot.status.is_empty());
+    crate::touch_settings::sync(window, snapshot);
     if snapshot.art_mode.interval_seconds != 0 {
         let art = window.global::<Art>();
         art.set_automatic(snapshot.art_mode.automatic);
@@ -192,6 +193,13 @@ fn city_row(city: &City) -> CityRow {
 
 pub fn navigate(window: &NowPlaying, panel: &str) {
     let dashboard = window.global::<Dashboard>();
+    let settings = window.global::<TouchSettings>();
+    settings.set_confirming(false);
+    if dashboard.get_panel() == "display" && settings.get_draft().start == settings.get_draft().end
+    {
+        settings.set_dirty(false);
+        settings.set_draft(settings.get_saved());
+    }
     if panel == "cover" && dashboard.get_panel() != "cover" {
         dashboard.set_draft_contain(dashboard.get_contain_cover());
         dashboard.set_draft_radius(dashboard.get_cover_radius());
@@ -250,6 +258,13 @@ pub fn clock(window: &NowPlaying) {
 pub fn command(action: &str, a: &str, b: &str, c: &str) -> Option<Command> {
     let (endpoint, payload) = match action {
         "selection" => ("selection", json!({"action": a, "id": b, "name": c})),
+        "library-configure" => (
+            "art-library",
+            json!({"action":"configure", "generation":a, "automatic":b == "true", "collectPlaying":c == "true"}),
+        ),
+        "art-library" if matches!(b, "sync" | "clear") => {
+            ("art-library", json!({"action":b, "generation":a}))
+        }
         "art-mode" => (
             "art-mode",
             json!({"automatic": a == "true", "intervalSeconds": b.parse::<u32>().ok()?, "maxAgeDays": c.parse::<u32>().ok()?}),
@@ -301,6 +316,12 @@ pub fn command_finished(window: &NowPlaying, command: Command, result: Result<Va
 
     let dashboard = window.global::<Dashboard>();
     dashboard.set_sending(false);
+    if command.endpoint == "brightness" && result.is_err() {
+        let settings = window.global::<TouchSettings>();
+        if !settings.get_dirty() {
+            settings.set_draft(settings.get_saved());
+        }
+    }
     if dashboard.get_panel().is_empty() {
         return;
     }

@@ -164,6 +164,8 @@
       </section>
       <section id="settings-panel" hidden>
         <ul class="settings-list">
+          <li><button type="button" data-panel="display" id="display-settings-button" hidden>Display</button></li>
+          <li><button type="button" data-panel="library">Artwork Library</button></li>
           <li><button type="button" data-panel="theme">Theme</button></li>
           <li><button type="button" data-panel="playbackLayout">Layout</button></li>
           <li><button type="button" data-panel="cover">Album cover</button></li>
@@ -173,11 +175,82 @@
           <li><button type="button" data-panel="jellyfinSettings">Jellyfin</button></li>
         </ul>
       </section>
+      <section id="library-panel" hidden>
+        <p id="library-unavailable" class="muted">Connect to Jellyfin to manage saved covers.</p>
+        <div id="library-controls" hidden>
+          <strong id="library-storage"></strong>
+          <p id="library-progress" role="status"></p>
+          <p id="library-last" class="muted"></p>
+          <div id="library-actions">
+            <button type="button" id="library-auto"></button>
+            <button type="button" id="library-playing"></button>
+            <div class="touch-row">
+              <button type="button" class="primary" id="library-sync">Sync now</button>
+              <button type="button" id="library-clear">Clear cache</button>
+            </div>
+          </div>
+          <div id="library-confirmation" hidden>
+            <p>Delete all local covers and turn off both collection switches? Jellyfin won’t change.</p>
+            <div class="touch-row">
+              <button type="button" id="library-cancel">Cancel</button>
+              <button type="button" id="library-confirm">Confirm clear</button>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section id="brightness-panel" hidden>
+        <p id="brightness-unavailable" class="muted">Display brightness unavailable.</p>
+        <div id="brightness-controls" hidden>
+          <p id="brightness-status" role="status"></p>
+          <div class="level-row">
+            <label for="normal">Normal</label>
+            <input id="normal" type="range" min="5" max="100">
+            <output id="normal-value" for="normal"></output>
+          </div>
+          <div class="touch-row">
+            <button type="button" id="preset-10">10%</button>
+            <button type="button" id="preset-25">25%</button>
+            <button type="button" id="preset-50">50%</button>
+            <button type="button" id="preset-100">100%</button>
+          </div>
+          <div class="level-row">
+            <button type="button" id="art-enabled"></button>
+            <input id="art" type="range" aria-label="Art Mode brightness" min="5" max="100">
+            <output id="art-value" for="art"></output>
+          </div>
+          <div class="level-row">
+            <button type="button" id="night-enabled"></button>
+            <input id="night" type="range" aria-label="Night brightness cap" min="5" max="100">
+            <output id="night-value" for="night"></output>
+          </div>
+          <div class="schedule-row">
+            <span>Start (local)</span>
+            <button type="button" id="start-hour-minus" aria-label="Start hour −">−</button>
+            <output id="start-hour"></output>
+            <button type="button" id="start-hour-plus" aria-label="Start hour +">+</button>
+            <span>:</span>
+            <button type="button" id="start-minute-minus" aria-label="Start minute −">−</button>
+            <output id="start-minute"></output>
+            <button type="button" id="start-minute-plus" aria-label="Start minute +">+</button>
+          </div>
+          <div class="schedule-row">
+            <span>End (local)</span>
+            <button type="button" id="end-hour-minus" aria-label="End hour −">−</button>
+            <output id="end-hour"></output>
+            <button type="button" id="end-hour-plus" aria-label="End hour +">+</button>
+            <span>:</span>
+            <button type="button" id="end-minute-minus" aria-label="End minute −">−</button>
+            <output id="end-minute"></output>
+            <button type="button" id="end-minute-plus" aria-label="End minute +">+</button>
+          </div>
+          <p id="schedule-error" class="error" role="alert" hidden>Choose different start and end times to save.</p>
+        </div>
+      </section>
       <section id="art-settings-panel" hidden>
         <form id="art-settings-form">
           <label class="checkbox"><input id="art-auto" type="checkbox"> Start automatically after 5 minutes idle or paused</label>
           <label class="field">Seconds per slide<input id="art-interval" type="number" min="5" max="3600" required></label>
-          <label class="field">Keep covers for this many days after last play<input id="art-age" type="number" min="1" max="365" required></label>
+          <label class="field">Days to keep non-library covers<input id="art-age" type="number" min="1" max="365" required></label>
           <button class="primary" type="submit">Save Art Mode</button>
         </form>
       </section>

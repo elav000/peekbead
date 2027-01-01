@@ -307,3 +307,116 @@ test('cancel or switch accounts mid-search and mid-pin discards results and cann
     }
   }
 });
+
+const levels = { normal: 40, artEnabled: false, art: 50, nightEnabled: false, night: 15, start: '22:00', end: '07:00' };
+const library = { automatic: true, collectPlaying: true, count: 12, bytes: 32000000, limitBytes: 2000000000,
+  lastSync: 1750000000, state: 'partial', processed: 14, total: 20, failed: 2 };
+
+async function settingsFixture(send) {
+  const { touchSettings } = await import('../web/touch-settings.js');
+  const fields = new Map();
+  const find = id => {
+    if (!fields.has(id)) fields.set(id, {});
+    return fields.get(id);
+  };
+  const settings = touchSettings(send, find);
+  const sync = changes => settings.sync(snapshot('paused', {
+    brightness: { ...levels, effective: 40, error: null }, artLibrary: library, ...changes,
+  }));
+  sync();
+  return { find, sync, settings };
+}
+
+test('Artwork Library: independent switches, progress and generation-bound clear confirmation', async () => {
+  const requests = [];
+  const { find, sync } = await settingsFixture((endpoint, payload) => { requests.push([endpoint, payload]); return true; });
+  assert.match(find('#library-progress').textContent, /Partial.*14.*20.*2/);
+  assert.match(find('#library-storage').textContent, /12.*32.*2 GB/);
+  await find('#library-auto').onclick();
+  await find('#library-sync').onclick();
+  assert.deepEqual(requests, [
+    ['art-library', { action: 'configure', generation: 'alpha', automatic: false, collectPlaying: true }],
+    ['art-library', { action: 'sync', generation: 'alpha' }],
+  ]);
+  find('#library-clear').onclick();
+  const clearRequestsBeforeConfirmation = requests.filter(([, r]) => r.action === 'clear').length;
+  assert.equal(clearRequestsBeforeConfirmation, 0);
+  assert.equal(find('#library-confirmation').hidden, false);
+  sync({ artMode: { available: true, generation: 'other' } });
+  assert.equal(find('#library-confirmation').hidden, true);
+  find('#library-clear').onclick();
+  await find('#library-confirm').onclick();
+  assert.deepEqual(requests.at(-1), ['art-library', { action: 'clear', generation: 'other' }]);
+  sync({ artMode: { available: false } });
+  assert.equal(find('#library-controls').hidden, true);
+});
+
+test('Display: unsupported hidden, normal works alone, edits survive in-flight snapshots and round-trip', async () => {
+  const sent = [];
+  const first = Promise.withResolvers();
+  const { find, sync } = await settingsFixture(async (endpoint, payload) => {
+    assert.equal(endpoint, 'brightness');
+    sent.push(payload);
+    if (sent.length === 1) await first.promise;
+    return true;
+  });
+  sync({ brightness: null });
+  assert.equal(find('#display-settings-button').hidden, true);
+  sync();
+  assert.equal(find('#display-settings-button').hidden, false);
+  assert.equal(Number(find('#normal').value), 40);
+  const saving = find('#preset-25').onclick();
+  assert.deepEqual(sent, [{ ...levels, normal: 25 }]);
+  find('#start-hour-plus').onclick();
+  find('#end-minute-minus').onclick();
+  find('#art-enabled').onclick();
+  find('#night-enabled').onclick();
+  sync();
+  assert.equal(Number(find('#normal').value), 25);
+  first.resolve();
+  await saving;
+  assert.deepEqual(sent.at(-1), { ...levels, normal: 25, artEnabled: true, nightEnabled: true, start: '23:00', end: '07:59' });
+  assert.equal(sent.length, 2);
+});
+
+test('pinned and automatic visibility transitions, reconnect and exit preserve screen', async () => {
+  for (const screen of ['services', 'jellyfin']) {
+    const views = [];
+    const report = () => views.push(frame.view(screen));
+    const frame = createArtMode({ render() {}, visibilityChanged: report, now: () => time,
+      fetch: async () => Response.json(['pin']), decode: async () => ({ close() {} }) });
+    let time = 0;
+    frame.sync(snapshot(), true, true);
+    report();
+    if (screen === 'services') await frame.enterManual('pin');
+    else { time = 300000; await frame.tick(); }
+    frame.sync(snapshot(), true, false);
+    report(); // onopen before the next snapshot
+    frame.exit();
+    assert.deepEqual(views, [false, true, true, false].map(artVisible => ({ screen, artVisible })));
+  }
+});
+
+test('an equal night schedule stays a draft across snapshots and can be corrected by touch', async () => {
+  const sent = [];
+  const { find, sync } = await settingsFixture(async (_, payload) => { sent.push(payload); return true; });
+  const brightness = { ...levels, start: '06:00', effective: 40, error: null };
+  sync({ brightness });
+  await find('#start-hour-plus').onclick();
+  sync({ brightness });
+  assert.equal(find('#schedule-error').hidden, false);
+  assert.equal(sent.length, 0);
+  await find('#start-minute-plus').onclick();
+  assert.deepEqual(sent, [{ ...levels, start: '07:01' }]);
+  find('#normal').value = '5';
+  await find('#normal').oninput();
+  assert.deepEqual(sent.at(-1), { ...levels, start: '07:01', normal: 5 });
+});
+
+test('a failed brightness save rolls back only the failed draft and shows hardware errors', async () => {
+  const { find, sync } = await settingsFixture(async () => false);
+  await find('#preset-100').onclick();
+  assert.equal(Number(find('#normal').value), 40);
+  sync({ brightness: { ...levels, effective: 40, error: 'Hardware unavailable' } });
+  assert.equal(find('#brightness-status').textContent, 'Hardware unavailable');
+});

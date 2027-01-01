@@ -19,7 +19,7 @@ export async function artRequest(fetch, url, signal, body) {
   return response;
 }
 
-export function createArtMode({ now = () => performance.now(), random = Math.random, fetch = globalThis.fetch, render,
+export function createArtMode({ now = () => performance.now(), random = Math.random, fetch = globalThis.fetch, render, visibilityChanged,
   decode = blob => createImageBitmap(blob) }) {
   let settings;
   let device;
@@ -36,7 +36,10 @@ export function createArtMode({ now = () => performance.now(), random = Math.ran
     controller.abort();
     current?.image.close();
     next?.image.close();
-    if (current) render({ mode: null, current: null, next: null });
+    if (current) {
+      render({ mode: null, current: null, next: null });
+      visibilityChanged?.();
+    }
   }
 
   function activity() {
@@ -125,11 +128,13 @@ export function createArtMode({ now = () => performance.now(), random = Math.ran
         exit();
         return "No usable covers yet. Play music on Jellyfin or choose an album to save its cover.";
       }
+      const entering = !run.current;
       run.current?.image.close();
       run.current = cover;
       run.next = null;
       run.seen.add(cover.id);
       render({ mode: run.mode, current: cover, next: null });
+      if (entering) visibilityChanged?.();
       if (!pinnedId) {
         run.next = await draw(run, ids);
         if (run.next && !signal.aborted) render({ mode: run.mode, current: cover, next: run.next });
@@ -164,7 +169,8 @@ export function createArtMode({ now = () => performance.now(), random = Math.ran
     }
   }
 
-  return { sync, activity, enterManual: (id, signal) => start(id ? "pinned" : "manual", id, signal), exit, tick };
+  const view = screen => ({ screen, artVisible: Boolean(session?.current) });
+  return { sync, activity, view, enterManual: (id, signal) => start(id ? "pinned" : "manual", id, signal), exit, tick };
 }
 
 // Composite the two fits once per slide. Only the upper canvas's opacity

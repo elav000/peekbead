@@ -3,11 +3,13 @@ import { $, element, text, status, renderList, requestCommand } from "./ui.js";
 import { createJellyfin } from "./jellyfin-screen.js";
 import { createServices } from "./services-screen.js";
 import { artRenderer, createArtMode } from "./art-mode.js";
+import { touchSettings } from "./touch-settings.js";
 import { artPanels } from "./art-picker.js";
 
 const dialog = $("#panel");
 const artOverlay = $("#art-frame");
-const frame = createArtMode({ render: artRenderer(artOverlay, closePanel) });
+const frame = createArtMode({ render: artRenderer(artOverlay, closePanel), visibilityChanged: reportScreen });
+const settings = touchSettings(send);
 const picker = artPanels({ frame, openPanel });
 const header = $(".top");
 const headerButtons = $(".header-buttons");
@@ -23,6 +25,7 @@ const panels = Object.assign({
   modules: { title: "Modules", section: "#module-panel", render: renderModulePicker },
   settings: { title: "Display settings", section: "#settings-panel" },
   ...picker.panels,
+  ...settings.panels,
   artSettings: { title: "Art Mode", section: "#art-settings-panel", parent: "settings", open: openArtSettings },
   theme: { title: "Theme", section: "#theme-panel", parent: "settings", render: renderThemes },
   glance: { title: "Clock & weather", section: "#glance-panel", parent: "settings", open: openGlance, close: closeGlance, render: renderWeatherSettings },
@@ -301,7 +304,7 @@ function renderThemes() {
 
 function reportScreen() {
   if (socket?.readyState === WebSocket.OPEN) {
-    socket.send(JSON.stringify({ screen: currentModule }));
+    socket.send(JSON.stringify(frame.view(currentModule)));
   }
 }
 
@@ -343,6 +346,7 @@ function connect() {
     }
     if (!state || typeof state !== "object" || Array.isArray(state)) return;
     snapshot = state;
+    settings.sync(snapshot);
     online = true;
     reconnect = 500;
     document.documentElement.dataset.theme = snapshot.theme;
@@ -356,6 +360,7 @@ function connect() {
   connection.onclose = () => {
     if (socket !== connection) return;
     socket = null;
+    settings.sync(null);
     online = false;
     for (const screen of builtInScreens) screen.sync?.(snapshot, online);
     renderScreen();
@@ -368,7 +373,10 @@ function connect() {
 function setPageActive(active) {
   if (pageActive === active) return;
   pageActive = active;
-  if (!active) online = false;
+  if (!active) {
+    settings.sync(null);
+    online = false;
+  }
   syncArt();
   visibleModule?.setActive?.(active);
   if (active) {

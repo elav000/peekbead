@@ -25,6 +25,8 @@ pub struct Snapshot {
     pub themes: Vec<(String, String)>,
     pub cover_style: CoverStyle,
     pub art_mode: crate::art_mode::Settings,
+    pub art_library: crate::touch_settings::Library,
+    pub brightness: Option<crate::touch_settings::Brightness>,
     pub title_scroll: TitleScroll,
     pub playback_layout: String,
     pub glance: Glance,
@@ -161,11 +163,18 @@ pub struct Command {
     pub payload: Value,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct View {
+    pub screen: Option<&'static str>,
+    pub art_visible: bool,
+}
+
 pub async fn run(
     port: u16,
     updates: Sender<Update>,
     mut commands: mpsc::Receiver<Command>,
-    mut viewing: watch::Receiver<Option<&'static str>>,
+    mut viewing: watch::Receiver<View>,
     mut art: watch::Receiver<Option<ArtJob>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let origin = format!("http://127.0.0.1:{port}");
@@ -207,7 +216,7 @@ pub async fn run(
                             if changed.is_err() { return Ok(()) }
                             showing = *viewing.borrow_and_update();
                             if socket.send(view_message(showing)).await.is_err() { break }
-                            if showing != Some("jellyfin") {
+                            if showing.screen != Some("jellyfin") {
                                 artwork_task.abort_all();
                                 if last_artwork.as_ref().is_some_and(|(_, _, loaded)| !loaded) {
                                     last_artwork = None;
@@ -242,7 +251,7 @@ pub async fn run(
                                     let needs_artwork = last_artwork.as_ref().is_none_or(|(old, at, loaded)| {
                                         old != &path || (!loaded && at.elapsed() >= Duration::from_secs(12))
                                     });
-                                    if showing == Some("jellyfin") && needs_artwork {
+                                    if showing.screen == Some("jellyfin") && needs_artwork {
                                         artwork_task.abort_all();
                                         last_artwork = Some((path.clone(), Instant::now(), false));
                                         let client = client.clone();
@@ -277,8 +286,8 @@ pub async fn run(
     }
 }
 
-fn view_message(screen: Option<&str>) -> Message {
-    Message::text(json!({"screen": screen}).to_string())
+fn view_message(view: View) -> Message {
+    Message::text(json!(view).to_string())
 }
 
 async fn fetch_artwork(client: &reqwest::Client, origin: &str, path: &str) -> Option<RgbaImage> {
@@ -521,6 +530,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn art_visibility_survives_socket_reconnect_until_exit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (updates, _received) = sync::channel();
+        let (_commands, pending) = mpsc::channel(1);
+        let visible = View {
+            screen: Some("services"),
+            art_visible: true,
+        };
+        let (view, visibility) = watch::channel(visible);
+        let (_art, jobs) = watch::channel(None);
+        let client =
+            tokio::spawn(
+                async move { run(port, updates, pending, visibility, jobs).await.unwrap() },
+            );
+        timeout(Duration::from_secs(6), async {
+            for reconnect in [false, true] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let received = socket.next().await.unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(received.to_text().unwrap()).unwrap(),
+                    json!({"screen":"services","artVisible":true})
+                );
+                if reconnect {
+                    view.send(View {
+                        art_visible: false,
+                        ..visible
+                    })
+                    .unwrap();
+                    let received = socket.next().await.unwrap().unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<Value>(received.to_text().unwrap()).unwrap(),
+                        json!({"screen":"services","artVisible":false})
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap();
+        client.abort();
+    }
+
+    #[tokio::test]
     async fn follows_the_selected_device_and_sends_playback_commands() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -528,7 +581,10 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
             let view = socket.next().await.unwrap().unwrap();
-            assert_eq!(view.to_text().unwrap(), r#"{"screen":"jellyfin"}"#);
+            assert_eq!(
+                view.to_text().unwrap(),
+                r#"{"artVisible":false,"screen":"jellyfin"}"#
+            );
             socket
                 .send(Message::text(
                     r#"{
@@ -580,11 +636,17 @@ mod tests {
             }
 
             let hidden = socket.next().await.unwrap().unwrap();
-            assert_eq!(hidden.to_text().unwrap(), r#"{"screen":null}"#);
+            assert_eq!(
+                hidden.to_text().unwrap(),
+                r#"{"artVisible":false,"screen":null}"#
+            );
         });
         let (updates, received) = sync::channel();
         let (commands, pending) = mpsc::channel(1);
-        let (view, visibility) = watch::channel(Some("jellyfin"));
+        let (view, visibility) = watch::channel(View {
+            screen: Some("jellyfin"),
+            art_visible: false,
+        });
         let (_art, jobs) = watch::channel(None);
         let client =
             tokio::spawn(
@@ -606,7 +668,7 @@ mod tests {
                 commands.send(Command {endpoint: "playback", payload: json!({"id": snapshot.selected().unwrap().id, "command": name})}).await.unwrap();
                 assert!(matches!(next().await, Update::CommandFinished(command, Ok(_)) if command.payload["id"] == "desk"));
             }
-            view.send(None).unwrap();
+            view.send(View::default()).unwrap();
             server.await.unwrap();
         }).await.unwrap();
         client.abort();

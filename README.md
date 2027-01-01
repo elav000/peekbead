@@ -73,11 +73,11 @@ Quick Connect saves the access token in `~/.config/peekbead/connection.json` by 
 
 - **Settings** has themes, cover layouts and styling, title scrolling, and clock and weather options. Tap a blank area to reveal the controls during playback. [Weather by Open-Meteo](https://open-meteo.com/)
 - **Modules → Services → Manage services** adds health URLs for your NAS, containers, or other home services.
-- **Settings → Jellyfin → Updates** pauses polling. Playback checks also pause when no visible screen is following Jellyfin. Players that support Jellyfin remote control get previous, play/pause, and next buttons.
+- **Settings → Jellyfin → Updates** pauses playback polling, not the separate artwork sync. Playback checks also pause when no visible screen is following Jellyfin. Players that support Jellyfin remote control get previous, play/pause, and next buttons.
 
 ## Art Mode
 
-Open **Modules → Art Mode** in either display. Play music on the selected Jellyfin device to collect its covers, or add a cover by searching for an album. PeekBead never scans your library or starts playback for Art Mode.
+Open **Modules → Art Mode** in either display to show album covers. Art Mode and library sync never start, pause or change playback.
 
 - **Slideshow** shuffles saved covers, showing each once per cycle. A single cover stays still. The whole cover fits over a dark, blurred background; changes fade over two seconds.
 - **Pin current album** holds the selected player's cover, even when paused. **Choose an album** lets you scroll through saved covers offline or **Search Jellyfin** by album title with the touch keyboard or a physical keyboard. Submit to search the connected account; only selecting a result saves its artwork.
@@ -85,7 +85,26 @@ Open **Modules → Art Mode** in either display. Play music on the selected Jell
 
 In **Settings → Art Mode**, enable automatic display (off by default) to start a slideshow after five uninterrupted minutes idle or paused on the Jellyfin screen. Playback resumes the player view. Automatic entry requires a reporting device and active polling; it won't cover settings, setup or Services. Set the interval (30 seconds by default, 5–3600 seconds) and retention (90 days by default, 1–365 days). The browser and native app share these settings and the cache when using the same service.
 
-The service stores up to 500 MB of covers in `~/.cache/peekbead/art-mode/` (`$XDG_CACHE_HOME/peekbead/art-mode/` if set, or `$PEEKBEAD_HOME/cache/art-mode/` with a custom home). It evicts least recently played covers first. Age starts at last play or when a new cover is explicitly saved; browsing, viewing and paused polling don't renew it. An expired pin stays on screen until dismissed. Saved covers survive restarts and Jellyfin outages; authentication rejection blocks access, and replacing or removing the saved connection clears its cache.
+### Artwork Library
+
+**Settings → Artwork Library** shows saved cover count, storage, last completed sync, progress and skipped or failed items. The two switches start **on** and work independently of automatic slideshow entry:
+
+- **Automatic sync** lists every music album visible to the connected Jellyfin account on first use and every 24 hours. PeekBead downloads only missing or changed covers, one at a time. **Sync now** also works with automatic sync off.
+- **Now Playing** gives the selected album priority, even if first seen paused. Browsing, syncing and paused polling don’t renew last play.
+- **Clear cache** asks for confirmation, cancels downloads, deletes local covers and turns **both** switches off. Reenable either to resume automatic collection. It doesn’t change Jellyfin or your slideshow interval.
+
+The service keeps up to **2 GB (2,000,000,000 bytes)** of covers in `~/.cache/peekbead/art-mode/` (`$XDG_CACHE_HOME/peekbead/art-mode/` if set, or `$PEEKBEAD_HOME/cache/art-mode/` with a custom home). Confirmed library members don’t age out. When a completed listing first confirms removal, the retention period starts then or at a later play. Non-library covers age from collection or last play. Saved covers survive restarts and Jellyfin outages; authentication rejection blocks access, and replacing or removing the saved connection clears its cache.
+
+**Partial sync** can mean missing artwork or an interrupted listing. Check album images, account access and connectivity, then retry **Sync now**. An incomplete listing won’t remove existing members. For **Storage full**, free disk space (PeekBead reserves 512 MiB) or review the 2 GB limit. Bulk downloads stop at capacity; playback and manually selected covers can replace lower-priority covers.
+
+## Display brightness
+
+**Settings → Display** controls the Pi’s physical backlight, including outside Art Mode. On first use PeekBead keeps the existing brightness (for example, 102 of 255 is 40%). Drag **Normal** from 5–100% or tap **10%, 25%, 50% or 100%**. Changes save automatically and apply across both clients. The current reading shows the last successfully applied level.
+
+- **Art Mode** is off by default, with a suggested level of 50%. Enable it for a separate brightness while any connected display shows a slideshow or pinned cover. The last display to exit or disconnect releases the override.
+- **Night cap** is off by default, with a suggested limit of 15% from 22:00 to 07:00. Use **− / +** for hours and minutes in the Pi’s local time. Start and end must differ. The cap can only dim the active level, never brighten it.
+
+If **Display** is missing, check that the Pi has a Linux backlight under `/sys/class/backlight/` (for example `10-0045`) and that the user running the service can read `max_brightness` and read and write `brightness`. Check device permissions and restart the service after correcting access. Don’t run PeekBead as root. Controls are hidden in demo mode and on unsupported hardware. If a write fails, PeekBead reports the error and retries; it doesn’t dim the image in software.
 
 ## Browser mode
 

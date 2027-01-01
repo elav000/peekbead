@@ -3,11 +3,12 @@ mod art_picker;
 mod backend;
 mod cover;
 mod dashboard;
+mod touch_settings;
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use backend::{Command, Playback, Snapshot, Update};
+use backend::{Command, Playback, Snapshot, Update, View};
 use serde_json::json;
 use slint::{ComponentHandle, Image, Timer, TimerMode};
 
@@ -342,6 +343,14 @@ fn options() -> Result<Options, &'static str> {
     Ok(options)
 }
 
+fn current_view(window: &NowPlaying) -> View {
+    let visible = window.get_visible_view();
+    View {
+        screen: visible.then(|| dashboard::screen_name(&window.global::<Dashboard>().get_screen())),
+        art_visible: visible && window.global::<Art>().get_active(),
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = options()?;
     let listener = if options.connect {
@@ -368,7 +377,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (art, jobs) = tokio::sync::watch::channel(None);
     let (send_update, updates) = mpsc::channel();
     let (commands, receive_command) = tokio::sync::mpsc::channel(2);
-    let (view, receive_view) = tokio::sync::watch::channel(Some(current_screen));
+    let (view, receive_view) = tokio::sync::watch::channel(current_view(&window));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -450,13 +459,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
 
     let weak = window.as_weak();
+    let sender = commands.clone();
     window
         .global::<Dashboard>()
         .on_save_glance(move |clock, unit, city| {
             let Some(window) = weak.upgrade() else { return };
             let dashboard = window.global::<Dashboard>();
             if !dashboard.get_sending()
-                && commands
+                && sender
                     .try_send(dashboard::glance(&clock, &unit, city))
                     .is_ok()
             {
@@ -467,7 +477,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weak = window.as_weak();
     let mut state = DisplayState::new(&window, art);
     let clock = Instant::now();
-    let mut announced = Some(current_screen);
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(150), move || {
         let Some(window) = weak.upgrade() else { return };
@@ -480,17 +489,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("Could not save the selected screen: {error}");
             }
         }
-        let screen = visible.then_some(current_screen);
-        if announced != screen {
-            announced = screen;
-            window.set_visible_view(visible);
-            let _ = view.send(screen);
-        }
+        window.set_visible_view(visible);
         let now = clock.elapsed();
         for update in updates.try_iter() {
             state.apply(&window, update, now);
         }
         state.art.borrow_mut().tick(&window, now);
+        let next = current_view(&window);
+        view.send_if_modified(|old| std::mem::replace(old, next) != next);
+        touch_settings::flush(&window, &commands);
         if visible {
             dashboard::clock(&window);
             if window.get_playback_state() == "idle"

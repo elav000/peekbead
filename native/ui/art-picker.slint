@@ -24,7 +24,7 @@ export component ArtSettings inherits VerticalLayout {
     auto := CheckBox { text: "Start after 5 minutes idle or paused"; checked: Art.automatic; min-height: 44px; }
     Label { text: "Change cover every " + interval.value + " seconds · 5–3600"; }
     interval := NumberSetting { value: Art.interval; minimum: 5; maximum: 3600; }
-    Label { text: "Keep covers for " + age.value + " days after last play · 1–365"; }
+    Label { text: "Keep non-library covers for " + age.value + " days · 1–365"; }
     age := NumberSetting { value: Art.days; minimum: 1; maximum: 365; }
     Action { label: "Save"; primary: true; enabled: root.enabled; activated => {
         root.save(auto.checked ? "true" : "false", interval.value + "", age.value + "");
