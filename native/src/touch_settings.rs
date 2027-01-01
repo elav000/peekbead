@@ -145,7 +145,7 @@ pub fn sync(window: &NowPlaying, snapshot: &Snapshot) {
         ui.set_supported(true);
     } else {
         ui.set_supported(false);
-        ui.set_dirty(false);
+        ui.set_edits(Default::default());
     }
 }
 
@@ -159,23 +159,48 @@ pub fn take_brightness(window: &NowPlaying) -> Option<Command> {
     if levels.start == levels.end {
         return None;
     }
-    ui.set_dirty(false);
+    // Only touches since the previous send belong to this command. The saved
+    // snapshot may be older or newer than the draft on unrelated fields.
+    let edits = ui.get_edits();
+    ui.set_edits(Default::default());
     let time = |minutes: i32| format!("{:02}:{:02}", minutes / 60, minutes % 60);
+    let mut payload = json!({});
+    if edits.normal {
+        payload["normal"] = json!(levels.normal);
+    }
+    if edits.art_enabled {
+        payload["artEnabled"] = json!(levels.art_enabled);
+    }
+    if edits.art {
+        payload["art"] = json!(levels.art);
+    }
+    if edits.night_enabled {
+        payload["nightEnabled"] = json!(levels.night_enabled);
+    }
+    if edits.night {
+        payload["night"] = json!(levels.night);
+    }
+    if edits.start {
+        payload["start"] = json!(time(levels.start));
+    }
+    if edits.end {
+        payload["end"] = json!(time(levels.end));
+    }
     Some(Command {
         endpoint: "brightness",
-        payload: json!({"normal":levels.normal, "artEnabled":levels.art_enabled, "art":levels.art,
-            "nightEnabled":levels.night_enabled, "night":levels.night, "start":time(levels.start), "end":time(levels.end)}),
+        payload,
     })
 }
 
 pub fn flush(window: &NowPlaying, commands: &tokio::sync::mpsc::Sender<Command>) {
+    let edits = window.global::<TouchSettings>().get_edits();
     if let Some(command) = take_brightness(window) {
         let dashboard = window.global::<Dashboard>();
         if commands.try_send(command).is_ok() {
             dashboard.set_sending(true);
             dashboard.set_notice("".into());
         } else {
-            window.global::<TouchSettings>().set_dirty(true);
+            window.global::<TouchSettings>().set_edits(edits);
         }
     }
 }

@@ -381,39 +381,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    std::thread::spawn(move || {
+    let service = move |closed: tokio::sync::oneshot::Receiver<()>| {
         runtime.block_on(async move {
-            if let Some(listener) = listener {
-                match tokio::net::TcpListener::from_std(listener) {
-                    Ok(listener) => {
-                        tokio::spawn(async move {
-                            if let Err(error) = peekbead::serve(
-                                listener,
-                                peekbead::settings_directory(),
-                                options.demo,
-                            )
-                            .await
-                            {
-                                eprintln!("PeekBead service stopped: {error}");
-                            }
-                        });
+            let session = async move {
+                tokio::select! {
+                    _ = closed => {},
+                    result = backend::run(options.port, send_update, receive_command, receive_view, jobs) => {
+                        if let Err(error) = result {
+                            eprintln!("PeekBead connection stopped: {error}");
+                        }
                     }
-                    Err(error) => eprintln!("Could not open the PeekBead service: {error}"),
                 }
+            };
+            if let Some(listener) = listener {
+                let listener = tokio::net::TcpListener::from_std(listener)
+                    .map_err(|error| error.to_string())?;
+                peekbead::serve_until(
+                    listener,
+                    peekbead::settings_directory(),
+                    options.demo,
+                    session,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            } else {
+                session.await;
             }
-            if let Err(error) = backend::run(
-                options.port,
-                send_update,
-                receive_command,
-                receive_view,
-                jobs,
-            )
-            .await
-            {
-                eprintln!("PeekBead connection stopped: {error}");
-            }
-        });
-    });
+            Ok(())
+        })
+    };
 
     let weak = window.as_weak();
     let sender = commands.clone();
@@ -510,7 +506,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    Ok(window.run()?)
+    run_window(&window, service)
+}
+
+fn run_window(
+    window: &NowPlaying,
+    service: impl FnOnce(tokio::sync::oneshot::Receiver<()>) -> Result<(), String> + Send + 'static,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (close, closed) = tokio::sync::oneshot::channel();
+    let service = std::thread::spawn(move || service(closed));
+    let result = window.run();
+    let _ = close.send(());
+    service
+        .join()
+        .map_err(|_| "PeekBead service thread panicked.")??;
+    Ok(result?)
 }
 
 #[cfg(test)]
@@ -552,6 +562,25 @@ mod ui_tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn closing_an_active_frame_waits_for_the_service_shutdown_result() {
+        slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+            threading: true,
+            ..Default::default()
+        })))
+        .unwrap();
+        let window = NowPlaying::new().unwrap();
+        window.global::<Art>().set_active(true);
+        window.set_visible_view(true);
+        assert!(current_view(&window).art_visible);
+        slint::quit_event_loop().unwrap();
+        let result = run_window(&window, |closed| {
+            closed.blocking_recv().unwrap();
+            Err("Panel restoration failed".into())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "Panel restoration failed");
     }
 
     #[test]

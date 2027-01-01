@@ -333,16 +333,24 @@ impl Scan {
         }
     }
 
-    async fn import(&self, batch: Vec<LibraryCover>, since: u64) -> io::Result<bool> {
+    async fn import(
+        &self,
+        batch: Vec<LibraryCover>,
+        since: u64,
+        progress: &mut Progress,
+    ) -> io::Result<bool> {
         self.yield_foreground().await;
-        match self
+        let count = batch.len();
+        let skipped = match self
             .cache(move |cache| cache.import_batch(batch, since, now()))
             .await
         {
-            Ok(result) => Ok(result.full),
-            Err(error) if error.kind() == io::ErrorKind::StorageFull => Ok(true),
-            Err(error) => Err(error),
-        }
+            Ok(result) => result.skipped,
+            Err(error) if error.kind() == io::ErrorKind::StorageFull => count,
+            Err(error) => return Err(error),
+        };
+        progress.failed += skipped;
+        Ok(skipped > 0)
     }
 
     async fn list(&self, progress: &mut Progress) -> io::Result<State> {
@@ -372,7 +380,7 @@ impl Scan {
                 }
                 if revision.is_empty() {
                     progress.failed += 1;
-                } else if !full {
+                } else {
                     pending.push(artwork);
                 }
             }
@@ -394,6 +402,11 @@ impl Scan {
             let mut batch = Vec::new();
             let mut reported = Instant::now();
             for artwork in missing {
+                // We still list subsequent pages and exclude their cache hits when full.
+                if full {
+                    progress.failed += end - progress.processed;
+                    break;
+                }
                 self.yield_foreground().await;
                 // A foreground selection can finish after the page-wide cache lookup.
                 let album = cover_key(&artwork).0.to_owned();
@@ -420,10 +433,9 @@ impl Scan {
                 }
                 progress.processed += 1;
                 if batch.len() == IMPORT_BATCH_SIZE {
-                    full = self.import(std::mem::take(&mut batch), since).await?;
-                    if full {
-                        break;
-                    }
+                    full = self
+                        .import(std::mem::take(&mut batch), since, progress)
+                        .await?;
                     self.report(*progress);
                     reported = Instant::now();
                 } else if reported.elapsed() >= Duration::from_secs(1) {
@@ -432,12 +444,17 @@ impl Scan {
                 }
             }
             if !batch.is_empty() {
-                full = self.import(batch, since).await?;
+                full = self.import(batch, since, progress).await?;
             }
             progress.processed = end;
             if end == progress.total {
                 break;
             }
+        }
+        // Raw offsets can reach the reported total despite overlap. Keep imports,
+        // but only a complete set of distinct IDs proves that an album is absent.
+        if members.len() != progress.total {
+            return Err(io::ErrorKind::InvalidData.into());
         }
         self.cache(move |cache| cache.reconcile(&members, now()))
             .await?;
@@ -524,6 +541,51 @@ pub async fn run(app: App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn art_library_full_counts_partial_batch_remainder_and_later_missing_but_not_hits() {
+        use axum::{Json, Router, extract::Query, routing::get};
+        let temp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        settings::save(
+            &temp.path().join("connection.json"),
+            json!({
+                "url":format!("http://{}", listener.local_addr().unwrap()),
+                "device_id":"test", "token":"token", "user_id":"listener"
+            }),
+        )
+        .unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(8, 8)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let app = crate::Display::new(temp.path().to_owned(), false).unwrap();
+        let total = IMPORT_BATCH_SIZE + 4;
+        {
+            let mut archive = app.archive.lock().unwrap();
+            let cache = archive.cache.as_mut().unwrap();
+            let hit = LibraryCover::prepare(&format!("{total:032x}"), "tiny", &png).unwrap();
+            cache.store_selected(hit, now()).unwrap();
+            cache.prune(now(), 90, cache.stats().1 * 2);
+        }
+        let routes = Router::new()
+            .route("/Items", get(move |Query(q): Query<Value>| async move {
+                let cut = IMPORT_BATCH_SIZE + 2;
+                let range = if q["startIndex"] == "0" { 1..=cut } else { cut + 1..=total };
+                let items: Vec<_> = range.map(|id| json!({"Id":format!("{id:032x}"),"Type":"MusicAlbum", "ImageTags":{"Primary":"tiny"}})).collect();
+                Json(json!({"Items":items, "TotalRecordCount":total}))
+            }))
+            .route("/Items/{id}/Images/Primary", get(move || async move { ([("content-type", "image/png")],png) }));
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        Scan::start(&app).unwrap().execute().await;
+        let snapshot = app.model().art_mode.library_snapshot();
+        assert_eq!(snapshot["state"], "full");
+        assert_eq!(snapshot["count"], 2);
+        assert_eq!(snapshot["processed"], total);
+        assert_eq!(snapshot["failed"], total - 2);
+        server.abort();
+    }
 
     #[test]
     fn art_library_schedule_and_snapshots_do_not_need_the_archive_lock() {

@@ -955,21 +955,19 @@ mod art_mode_native {
         assert_eq!(normal.accessible_value().unwrap(), "25");
         let command = crate::touch_settings::take_brightness(&app).unwrap();
         assert_eq!(command.endpoint, "brightness");
-        assert_eq!(
-            command.payload,
-            json!({"normal":25,"artEnabled":false,"art":50,"nightEnabled":false,"night":15,"start":"22:00","end":"07:00"})
-        );
+        assert_eq!(command.payload, json!({"normal":25}));
         press(&app, "Start hour +");
         press(&app, "End minute −");
         press(&app, "Art Mode: Off");
         press(&app, "Night cap: Off");
+        data["brightness"]["art"] = json!(80);
         sync(&data);
         capture(&app, "display-edits.png");
         assert_eq!(
             crate::touch_settings::take_brightness(&app)
                 .unwrap()
                 .payload,
-            json!({"normal":25,"artEnabled":true,"art":50,"nightEnabled":true,"night":15,"start":"23:00","end":"07:59"})
+            json!({"artEnabled":true,"nightEnabled":true,"start":"23:00","end":"07:59"})
         );
         assert_eq!(app.global::<Art>().get_interval(), 180);
         data["brightness"]["start"] = json!("06:00");

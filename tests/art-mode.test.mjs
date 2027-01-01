@@ -421,16 +421,16 @@ test('Display: unsupported hidden, normal works alone, edits survive in-flight s
   assert.equal(find('#display-settings-button').hidden, false);
   assert.equal(Number(find('#normal').value), 40);
   const saving = find('#preset-25').onclick();
-  assert.deepEqual(sent, [{ ...levels, normal: 25 }]);
+  assert.deepEqual(sent, [{ normal: 25 }]);
   find('#start-hour-plus').onclick();
   find('#end-minute-minus').onclick();
   find('#art-enabled').onclick();
   find('#night-enabled').onclick();
-  sync();
+  sync({ brightness: { ...levels, art: 80, effective: 40, error: null } });
   assert.equal(Number(find('#normal').value), 25);
   first.resolve();
   await saving;
-  assert.deepEqual(sent.at(-1), { ...levels, normal: 25, artEnabled: true, nightEnabled: true, start: '23:00', end: '07:59' });
+  assert.deepEqual(sent.at(-1), { artEnabled: true, nightEnabled: true, start: '23:00', end: '07:59' });
   assert.equal(sent.length, 2);
 });
 
@@ -462,10 +462,10 @@ test('an equal night schedule stays a draft across snapshots and can be correcte
   assert.equal(find('#schedule-error').hidden, false);
   assert.equal(sent.length, 0);
   await find('#start-minute-plus').onclick();
-  assert.deepEqual(sent, [{ ...levels, start: '07:01' }]);
+  assert.deepEqual(sent, [{ start: '07:01' }]);
   find('#normal').value = '5';
   await find('#normal').oninput();
-  assert.deepEqual(sent.at(-1), { ...levels, start: '07:01', normal: 5 });
+  assert.deepEqual(sent.at(-1), { normal: 5 });
 });
 
 test('a failed brightness save rolls back only the failed draft and shows hardware errors', async () => {

@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -54,6 +54,20 @@ mod clock {
 }
 
 impl Preferences {
+    fn merge(self, patch: Value) -> Option<Self> {
+        let Value::Object(fields) = patch else {
+            return None;
+        };
+        if fields.is_empty() {
+            return None;
+        }
+        let mut next = json!(self);
+        for (key, value) in fields {
+            next[key] = value;
+        }
+        Self::parse(next)
+    }
+
     fn parse(value: Value) -> Option<Self> {
         let prefs: Self = serde_json::from_value(value).ok()?;
         (prefs.start != prefs.end
@@ -87,7 +101,7 @@ fn raw(level: u8, max: u32) -> u32 {
 }
 
 const MAX_BATCH: usize = 64;
-type Change = (Preferences, oneshot::Sender<bool>);
+type Change = (Value, oneshot::Sender<Result<(), ApiError>>);
 
 pub struct Brightness {
     prefs: Preferences,
@@ -118,8 +132,6 @@ impl Brightness {
 }
 
 pub async fn change(app: &App, payload: Value) -> Result<(), ApiError> {
-    let prefs = Preferences::parse(payload)
-        .ok_or("Choose brightness from 5 to 100 and distinct start and end times in HH:MM.")?;
     let unavailable = || {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -135,16 +147,10 @@ pub async fn change(app: &App, payload: Value) -> Result<(), ApiError> {
         .clone();
     let (reply, saved) = oneshot::channel();
     changes
-        .send((prefs, reply))
+        .send((payload, reply))
         .await
         .map_err(|_| unavailable())?;
-    if !saved.await.map_err(|_| unavailable())? {
-        return Err(ApiError(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not save the display settings.",
-        ));
-    }
-    Ok(())
+    saved.await.map_err(|_| unavailable())?
 }
 
 pub struct Controller {
@@ -235,7 +241,9 @@ impl Controller {
         }
     }
 
-    pub async fn run(mut self, app: App) {
+    pub async fn run(mut self, app: App, shutdown: impl Future<Output = ()>) -> io::Result<()> {
+        tokio::pin!(shutdown);
+        let mut stopping = false;
         let mut batch: Vec<Change> = Vec::new();
         loop {
             let (mut prefs, previous) = {
@@ -243,11 +251,19 @@ impl Controller {
                 let state = model.brightness.as_ref().unwrap();
                 (state.prefs, state.effective)
             };
-            // Acknowledge a slider burst together, only after its last setting is durable.
+            // Merge in arrival order, including edits from other clients in the same burst.
+            let mut next = prefs;
+            let mut replies = Vec::new();
+            for (patch, reply) in batch.drain(..) {
+                if let Some(merged) = next.merge(patch) {
+                    next = merged;
+                    replies.push(reply);
+                } else {
+                    let _ = reply.send(Err("Choose brightness from 5 to 100 and distinct start and end times in HH:MM.".into()));
+                }
+            }
             let mut saved = true;
-            if let Some(&(next, _)) = batch.last()
-                && (!self.persisted || next != prefs)
-            {
+            if !replies.is_empty() && (!self.persisted || next != prefs) {
                 let path = app.directory.join("brightness.json");
                 saved = matches!(
                     spawn_blocking(move || settings::save(&path, next)).await,
@@ -258,7 +274,7 @@ impl Controller {
                     prefs = next;
                 }
             }
-            let art = app.model().brightness.as_ref().unwrap().viewers != 0;
+            let art = !stopping && app.model().brightness.as_ref().unwrap().viewers != 0;
             let now = Local::now();
             let target = effective(&prefs, art, (now.num_seconds_from_midnight() / 60) as u16);
             let boundary = Instant::now() + Duration::from_secs(60 - u64::from(now.second()))
@@ -277,11 +293,29 @@ impl Controller {
                     app.publish();
                 }
             }
-            for (_, reply) in batch.drain(..) {
-                let _ = reply.send(saved);
+            for reply in replies {
+                let _ = reply.send(if saved {
+                    Ok(())
+                } else {
+                    Err(ApiError(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not save the display settings.",
+                    ))
+                });
+            }
+            if stopping {
+                return if failed {
+                    Err(io::Error::other(
+                        "Could not restore the display brightness.",
+                    ))
+                } else {
+                    Ok(())
+                };
             }
             time::sleep(Duration::from_millis(100)).await;
             tokio::select! {
+                biased;
+                _ = &mut shutdown => stopping = true,
                 _ = self.changes.recv_many(&mut batch, MAX_BATCH) => {},
                 _ = app.brightness_changed.notified() => {},
                 _ = time::sleep_until(boundary) => {},
@@ -417,7 +451,7 @@ mod tests {
         settings::save(&tmp.path().join("brightness.json"), value).unwrap();
         let app = Display::new(tmp.path().to_owned(), false).unwrap();
         let controller = Controller::attach(&app, tmp.path()).unwrap();
-        let task = tokio::spawn(controller.run(app.clone()));
+        let task = tokio::spawn(controller.run(app.clone(), std::future::pending()));
         assert!(
             change(&app, settings::load(&tmp.path().join("brightness.json")))
                 .await
@@ -433,7 +467,7 @@ mod tests {
         let path = panel(tmp.path(), 102);
         let app = Display::new(tmp.path().to_owned(), false).unwrap();
         let controller = Controller::attach(&app, tmp.path()).unwrap();
-        let task = tokio::spawn(controller.run(app.clone()));
+        let task = tokio::spawn(controller.run(app.clone(), std::future::pending()));
         let settings_path = tmp.path().join("brightness.json");
         let defaults = json!({"normal":40, "artEnabled":false, "art":50,
             "nightEnabled":false, "night":15, "start":"22:00", "end":"07:00"});
@@ -458,7 +492,7 @@ mod tests {
         let path = panel(tmp.path(), 101);
         let app = Display::new(tmp.path().to_owned(), false).unwrap();
         let controller = Controller::attach(&app, tmp.path()).unwrap();
-        let task = tokio::spawn(controller.run(app.clone()));
+        let task = tokio::spawn(controller.run(app.clone(), std::future::pending()));
         let mut value = prefs();
         value["nightEnabled"] = json!(false);
         let start = Instant::now();
@@ -480,7 +514,7 @@ mod tests {
         fs::write(&path, "50\n").unwrap();
         let app = Display::new(tmp.path().to_owned(), false).unwrap();
         let controller = Controller::attach(&app, tmp.path()).unwrap();
-        let task = tokio::spawn(controller.run(app.clone()));
+        let task = tokio::spawn(controller.run(app.clone(), std::future::pending()));
         wait(&app, |s| s["effective"] == 60).await;
         assert_eq!(fs::read_to_string(&path).unwrap().trim(), "153");
         fs::remove_file(&path).unwrap();
@@ -489,10 +523,100 @@ mod tests {
         assert!(state(&app)["error"].is_string());
         assert_eq!(state(&app)["effective"], 60);
         fs::write(&path, "153\n").unwrap();
-        assert!(change(&app, value).await.is_ok());
+        // No further POST, viewer event or manual wakeup: the retry timer must recover.
+        let mut updated = app.updated.subscribe();
+        timeout(Duration::from_secs(8), updated.changed())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(state(&app)["error"].is_null());
+        assert_eq!(state(&app)["effective"], 40);
         assert_eq!(fs::read_to_string(&path).unwrap().trim(), "102");
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn brightness_merges_two_clients_and_rejects_only_invalid_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        panel(tmp.path(), 102);
+        let app = Display::new(tmp.path().to_owned(), false).unwrap();
+        let controller = Controller::attach(&app, tmp.path()).unwrap();
+        let worker = tokio::spawn(controller.run(app.clone(), std::future::pending()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let routes = router(app.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let post = |v| {
+            reqwest::Client::new()
+                .post(format!("{origin}/api/brightness"))
+                .header("origin", &origin)
+                .json(&v)
+                .send()
+        };
+        let (native, browser) = tokio::join!(
+            post(json!({"normal":75})),
+            post(json!({"nightEnabled":true}))
+        );
+        assert_eq!(native.unwrap().status(), 200);
+        assert_eq!(browser.unwrap().status(), 200);
+        assert_eq!(state(&app)["normal"], 75);
+        assert_eq!(state(&app)["nightEnabled"], true);
+        let (first, invalid, last) = tokio::join!(
+            biased;
+            change(&app, json!({"start":"08:00"})),
+            change(&app, json!({"end":"08:00", "normal":10})),
+            change(&app, json!({"art":35})),
+        );
+        assert!(first.is_ok() && last.is_ok());
+        assert!(matches!(invalid, Err(ApiError(StatusCode::BAD_REQUEST, _))));
+        for bad in [json!({}), json!({"normal":null}), json!({"path":"other"})] {
+            assert_eq!(post(bad).await.unwrap().status(), 400);
+        }
+        assert_eq!(
+            settings::load(&tmp.path().join("brightness.json")),
+            json!({"normal":75,"nightEnabled":true,"night":15,"artEnabled":false,"art":35,"start":"08:00","end":"07:00"})
+        );
+        server.abort();
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn brightness_embedded_shutdown_restores_before_return_with_a_live_pinned_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = panel(tmp.path(), 102);
+        let mut value = prefs();
+        value["nightEnabled"] = json!(false);
+        settings::save(&tmp.path().join("brightness.json"), value).unwrap();
+        let app = Display::new(tmp.path().to_owned(), false).unwrap();
+        let controller = Controller::attach(&app, tmp.path()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (close_window, closed) = oneshot::channel();
+        let service = tokio::spawn(crate::serve_display(
+            listener,
+            app.clone(),
+            Some(controller),
+            async { closed.await.unwrap() },
+        ));
+        let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("origin", format!("http://{addr}").parse().unwrap());
+        let mut pinned = connect_async(request).await.unwrap().0;
+        pinned
+            .send(Message::text(r#"{"screen":"services","artVisible":true}"#))
+            .await
+            .unwrap();
+        wait(&app, |s| s["effective"] == 10).await;
+        assert_eq!(fs::read_to_string(&path).unwrap().trim(), "26");
+        close_window.send(()).unwrap();
+        timeout(Duration::from_secs(2), service)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap().trim(), "102");
+        drop(pinned);
     }
 
     #[tokio::test]
@@ -501,7 +625,7 @@ mod tests {
         let path = panel(tmp.path(), 102);
         let app = Display::new(tmp.path().to_owned(), false).unwrap();
         let controller = Controller::attach(&app, tmp.path()).unwrap();
-        let worker = tokio::spawn(controller.run(app.clone()));
+        let worker = tokio::spawn(controller.run(app.clone(), std::future::pending()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let origin = format!("http://{addr}");

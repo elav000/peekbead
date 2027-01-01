@@ -7,6 +7,11 @@ export struct Levels {
     start: int, end: int,
 }
 
+export struct LevelEdits {
+    normal: bool, art-enabled: bool, art: bool, night-enabled: bool, night: bool,
+    start: bool, end: bool,
+}
+
 export global TouchSettings {
     in property <string> generation;
     in property <bool> automatic;
@@ -23,7 +28,8 @@ export global TouchSettings {
     in property <string> error;
     in property <Levels> saved;
     in-out property <Levels> draft;
-    in-out property <bool> dirty;
+    in-out property <LevelEdits> edits;
+    out property <bool> dirty: edits.normal || edits.art-enabled || edits.art || edits.night-enabled || edits.night || edits.start || edits.end;
 }
 
 export component LibrarySettings inherits VerticalLayout {
@@ -84,7 +90,7 @@ component Level inherits HorizontalLayout {
     if name != "Normal": Action {
         width: 168px;
         label: root.name + (root.active ? ": On" : ": Off"); selected: root.active;
-        activated => { root.toggle(); TouchSettings.dirty = true; }
+        activated => { root.toggle(); }
     }
     // Dragging writes Slider.value and breaks a one-way binding. Follow later presets and snapshots too.
     changed level => { slider.value = root.level; }
@@ -92,7 +98,7 @@ component Level inherits HorizontalLayout {
         accessible-label: root.name + " brightness";
         min-height: 44px; minimum: 5; maximum: 100; step: 1;
         value: root.level;
-        changed(v) => { root.adjust(round(v)); TouchSettings.dirty = true; }
+        changed(v) => { root.adjust(round(v)); }
     }
     Label { width: 48px; text: root.level + "%"; font-size: 16px; horizontal-alignment: right; vertical-alignment: center; color: Colors.foreground; }
 }
@@ -104,11 +110,11 @@ component ClockPart inherits HorizontalLayout {
     callback adjust(int);
     spacing: 4px;
     Action { label: "−"; accessible-label: root.name + " −"; width: 46px; activated => {
-        root.adjust(mod(root.value + root.limit - 1, root.limit)); TouchSettings.dirty = true;
+        root.adjust(mod(root.value + root.limit - 1, root.limit));
     } }
     Label { width: 28px; text: (root.value < 10 ? "0" : "") + root.value; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; color: Colors.foreground; }
     Action { label: "+"; accessible-label: root.name + " +"; width: 46px; activated => {
-        root.adjust(mod(root.value + 1, root.limit)); TouchSettings.dirty = true;
+        root.adjust(mod(root.value + 1, root.limit));
     } }
 }
 
@@ -126,21 +132,21 @@ component ScheduleTime inherits HorizontalLayout {
 export component DisplaySettings inherits VerticalLayout {
     spacing: 5px;
     Note { text: TouchSettings.error != "" ? TouchSettings.error : "Current brightness: " + TouchSettings.effective + "% · Changes save automatically"; color: Colors.accent; }
-    Level { name: "Normal"; level: TouchSettings.draft.normal; adjust(v) => { TouchSettings.draft.normal = v; } }
+    Level { name: "Normal"; level: TouchSettings.draft.normal; adjust(v) => { TouchSettings.draft.normal = v; TouchSettings.edits.normal = true; } }
     HorizontalLayout {
         spacing: 8px;
         for preset in [10, 25, 50, 100]: Action {
             label: preset + "%"; selected: TouchSettings.draft.normal == preset;
-            activated => { TouchSettings.draft.normal = preset; TouchSettings.dirty = true; }
+            activated => { TouchSettings.draft.normal = preset; TouchSettings.edits.normal = true; }
         }
     }
     Level { name: "Art Mode"; level: TouchSettings.draft.art; active: TouchSettings.draft.art-enabled;
-        toggle => { TouchSettings.draft.art-enabled = !TouchSettings.draft.art-enabled; }
-        adjust(v) => { TouchSettings.draft.art = v; } }
+        toggle => { TouchSettings.draft.art-enabled = !TouchSettings.draft.art-enabled; TouchSettings.edits.art-enabled = true; }
+        adjust(v) => { TouchSettings.draft.art = v; TouchSettings.edits.art = true; } }
     Level { name: "Night cap"; level: TouchSettings.draft.night; active: TouchSettings.draft.night-enabled;
-        toggle => { TouchSettings.draft.night-enabled = !TouchSettings.draft.night-enabled; }
-        adjust(v) => { TouchSettings.draft.night = v; } }
-    ScheduleTime { name: "Start"; minutes: TouchSettings.draft.start; adjust(v) => { TouchSettings.draft.start = v; } }
-    ScheduleTime { name: "End"; minutes: TouchSettings.draft.end; adjust(v) => { TouchSettings.draft.end = v; } }
+        toggle => { TouchSettings.draft.night-enabled = !TouchSettings.draft.night-enabled; TouchSettings.edits.night-enabled = true; }
+        adjust(v) => { TouchSettings.draft.night = v; TouchSettings.edits.night = true; } }
+    ScheduleTime { name: "Start"; minutes: TouchSettings.draft.start; adjust(v) => { TouchSettings.draft.start = v; TouchSettings.edits.start = true; } }
+    ScheduleTime { name: "End"; minutes: TouchSettings.draft.end; adjust(v) => { TouchSettings.draft.end = v; TouchSettings.edits.end = true; } }
     if TouchSettings.draft.start == TouchSettings.draft.end: Note { text: "Choose different start and end times to save."; color: Colors.accent; }
 }

@@ -83,20 +83,20 @@ export function touchSettings(send, find = $) {
   async function edit(key, value) {
     draft = { ...draft, [key]: value };
     renderDraft();
-    if (draft.start === draft.end) return;
-    pending = draft;
+    pending = { ...pending, [key]: value };
     if (saving) return;
     saving = true;
-    while (pending) {
+    while (pending && draft.start !== draft.end) {
       const next = pending;
       pending = null;
       const ok = await send("brightness", next);
-      if (!ok && draft === next && saved) resetDraft();
+      if (!ok && !pending && saved) resetDraft();
     }
     saving = false;
   }
 
   function resetDraft() {
+    pending = null;
     const { normal, artEnabled, art, nightEnabled, night, start, end } = saved;
     draft = { normal, artEnabled, art, nightEnabled, night, start, end };
     renderDraft();

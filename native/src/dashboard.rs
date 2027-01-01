@@ -197,7 +197,7 @@ pub fn navigate(window: &NowPlaying, panel: &str) {
     settings.set_confirming(false);
     if dashboard.get_panel() == "display" && settings.get_draft().start == settings.get_draft().end
     {
-        settings.set_dirty(false);
+        settings.set_edits(Default::default());
         settings.set_draft(settings.get_saved());
     }
     if panel == "cover" && dashboard.get_panel() != "cover" {

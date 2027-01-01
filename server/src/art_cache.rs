@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     cmp::Reverse,
     collections::{HashMap, HashSet},
     fs,
@@ -72,6 +72,9 @@ struct Cover {
     bulk: bool,
     size: u64,
     digest: String,
+    // A bad read invalidates this JPEG, not the album's retention history.
+    #[serde(skip)]
+    invalid: Cell<bool>,
 }
 
 impl Cover {
@@ -80,7 +83,8 @@ impl Cover {
     }
 
     fn present(&self, root: &Path) -> bool {
-        self.id.len() == 32
+        !self.invalid.get()
+            && self.id.len() == 32
             && self.id.bytes().all(|byte| byte.is_ascii_hexdigit())
             && (1..=MAX_IMAGE_BYTES).contains(&self.size)
             && fs::symlink_metadata(self.path(root))
@@ -126,6 +130,7 @@ impl LibraryCover {
             bulk: false,
             size: jpeg.len() as u64,
             digest: format!("{:x}", Sha256::digest(&jpeg)),
+            invalid: Cell::new(false),
         };
         Ok(Self { cover, jpeg })
     }
@@ -134,7 +139,7 @@ impl LibraryCover {
 #[derive(Default)]
 pub struct ImportResult {
     pub imported: usize,
-    pub full: bool,
+    pub skipped: usize,
 }
 
 /// Synchronous store for one connection. Call from a blocking worker, not the async executor.
@@ -283,7 +288,7 @@ impl ArtCache {
             bytes -= self.album(&image.cover.album).map_or(0, |old| old.size);
             bytes += image.cover.size;
             if bytes > self.limit {
-                result.full = true;
+                result.skipped = batch.len() - result.imported;
                 break;
             }
             result.imported += 1;
@@ -563,17 +568,18 @@ impl ArtCache {
     }
 
     fn read_cover(&self, cover: &Cover) -> Option<Vec<u8>> {
-        if !cover.present(&self.root) {
-            self.manifest.borrow_mut().take();
-            return None;
-        }
         let mut bytes = Vec::new();
-        fs::File::open(cover.path(&self.root))
-            .ok()?
-            .take(cover.size + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        (format!("{:x}", Sha256::digest(&bytes)) == cover.digest).then_some(bytes)
+        if cover.present(&self.root)
+            && fs::File::open(cover.path(&self.root))
+                .and_then(|file| file.take(cover.size + 1).read_to_end(&mut bytes))
+                .is_ok()
+            && format!("{:x}", Sha256::digest(&bytes)) == cover.digest
+        {
+            return Some(bytes);
+        }
+        cover.invalid.set(true);
+        self.manifest.borrow_mut().take();
+        None
     }
 }
 
@@ -775,7 +781,7 @@ mod tests {
         let result = cache
             .import_batch(vec![library_art("c", "v1")], 0, 2 * DAY)
             .unwrap();
-        assert!(!result.full);
+        assert_eq!(result.skipped, 0);
         assert_eq!(result.imported, 1);
         assert_eq!(cache.stats(), stats);
         let cache = ArtCache::open(root, 2 * DAY, 90).unwrap();
@@ -836,7 +842,7 @@ mod tests {
         let result = cache
             .import_batch(vec![library_art("c", "v1")], cache.version(), DAY)
             .unwrap();
-        assert!(result.full);
+        assert_eq!(result.skipped, 1);
         assert_eq!(result.imported, 0);
         assert_eq!(cache.ids(), ids);
         let version = cache.version();
@@ -1044,6 +1050,15 @@ mod tests {
         corrupt[0] = 0;
         fs::write(&path, corrupt).unwrap();
         assert!(cache.read(&id).is_none());
+        assert!(!cache.has_revision("a", "rev"));
+        assert!(cache.ids().is_empty());
+        let result = cache
+            .import_batch(vec![library_art("a", "rev")], cache.version(), 2)
+            .unwrap();
+        assert_eq!(result.imported, 1);
+        let id = cache.ids().remove(0);
+        assert!(cache.read(&id).is_some());
+        let path = root.join(format!("{id}.jpg"));
         fs::write(&path, b"truncated").unwrap();
         assert!(cache.read(&id).is_none());
         assert!(!cache.touch("a", "rev", 2));

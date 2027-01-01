@@ -2023,10 +2023,10 @@ async fn art_library_initial_incremental_pages_and_paused_playback_share_revisio
     let other = library_album("33333333333333333333333333333333", "v2");
     *fake.pages.lock().unwrap() = vec![
         (0, page(vec![album.clone(), album.clone()], 4)),
-        (2, page(vec![album, other], 4)),
+        (2, page(vec![album.clone(), other.clone()], 4)),
     ];
     let (base, task) = kiosk(temp.path(), false).await;
-    let initial = library_state(&base, |s| s["lastSync"].is_u64()).await;
+    let initial = library_state(&base, |s| s["state"] != "syncing" && s["processed"] == 4).await;
     let generation = &initial["artMode"]["generation"];
     let state = &initial["artLibrary"];
     assert_eq!(state["automatic"], true);
@@ -2034,7 +2034,8 @@ async fn art_library_initial_incremental_pages_and_paused_playback_share_revisio
     assert_eq!(state["count"], 2);
     assert_eq!(state["processed"], 4);
     assert_eq!(state["total"], 4);
-    assert_eq!(state["failed"], 0);
+    assert_eq!(state["state"], "partial");
+    assert!(state["lastSync"].is_null());
     assert_eq!(state["limitBytes"], 2_000_000_000);
     assert!(state["bytes"].as_u64().unwrap() > 0);
     assert_eq!(fake.requests.load(Ordering::Relaxed), 2);
@@ -2059,14 +2060,15 @@ async fn art_library_initial_incremental_pages_and_paused_playback_share_revisio
     })
     .await
     .unwrap();
+    *fake.pages.lock().unwrap() = vec![(0, page(vec![album], 2)), (1, page(vec![other], 2))];
     library_action(&base, generation, json!({"action":"sync"})).await;
     library_state(&base, |s| {
-        s["state"] == "idle" && fake.listings.lock().unwrap().len() >= 4
+        s["state"] == "idle" && s["lastSync"].is_u64() && fake.listings.lock().unwrap().len() >= 4
     })
     .await;
     let second_run_image_requests = fake.requests.load(Ordering::Relaxed) - 2;
     assert_eq!(second_run_image_requests, 0);
-    fake.pages.lock().unwrap()[1].1["Items"][1]["ImageTags"]["Primary"] = json!("v3");
+    fake.pages.lock().unwrap()[1].1["Items"][0]["ImageTags"]["Primary"] = json!("v3");
     library_action(&base, generation, json!({"action":"sync"})).await;
     library_state(&base, |s| {
         s["state"] == "idle" && fake.listings.lock().unwrap().len() >= 6
@@ -2081,6 +2083,33 @@ async fn art_library_initial_incremental_pages_and_paused_playback_share_revisio
             .iter()
             .all(|c| c["played"] == 0)
     );
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_library_sync_repairs_a_rejected_jpeg_without_a_tag_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = library_server(temp.path()).await;
+    *fake.pages.lock().unwrap() = vec![(0, page(vec![library_album(PICKER_ALBUM, "tiny")], 1))];
+    let (base, task) = kiosk(temp.path(), false).await;
+    let done = library_state(&base, |s| s["lastSync"].is_u64()).await;
+    let id = cover_ids(&base).await.remove(0);
+    let path = art_root(temp.path()).join(format!("{id}.jpg"));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] = 0;
+    std::fs::write(path, bytes).unwrap();
+    assert_eq!(art_get(&base, &format!("/{id}")).await.status(), 404);
+    assert!(cover_ids(&base).await.is_empty());
+    library_action(
+        &base,
+        &done["artMode"]["generation"],
+        json!({"action":"sync"}),
+    )
+    .await;
+    let repaired = wait_for_cover(&base, &id).await;
+    assert_eq!(art_get(&base, &format!("/{repaired}")).await.status(), 200);
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 2);
     task.abort();
     upstream.abort();
 }
@@ -2136,7 +2165,7 @@ async fn art_library_partial_pages_no_reconcile_restart_resumes_and_401_denies()
 }
 
 #[tokio::test]
-async fn art_library_mismatched_page_offset_cannot_remove_a_member() {
+async fn art_library_overlapping_pages_cannot_remove_a_member_even_with_correct_offsets() {
     let temp = tempfile::tempdir().unwrap();
     let (fake, _, upstream) = library_server(temp.path()).await;
     let albums: Vec<_> = (1..=4)
@@ -2162,6 +2191,21 @@ async fn art_library_mismatched_page_offset_cannot_remove_a_member() {
     let stopped = library_state(&base, |s| s["state"] != "syncing").await;
     assert_eq!(stopped["artLibrary"]["state"], "partial");
     assert_eq!(stopped["artLibrary"]["processed"], 2);
+    assert_eq!(
+        stopped["artLibrary"]["lastSync"],
+        done["artLibrary"]["lastSync"]
+    );
+    assert_eq!(library_index(temp.path()), before);
+    fake.pages.lock().unwrap()[1].1["StartIndex"] = json!(2);
+    library_action(
+        &base,
+        &done["artMode"]["generation"],
+        json!({"action":"sync"}),
+    )
+    .await;
+    let stopped = library_state(&base, |s| s["state"] != "syncing").await;
+    assert_eq!(stopped["artLibrary"]["processed"], 4);
+    assert_eq!(stopped["artLibrary"]["state"], "partial");
     assert_eq!(
         stopped["artLibrary"]["lastSync"],
         done["artLibrary"]["lastSync"]

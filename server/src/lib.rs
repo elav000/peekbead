@@ -538,6 +538,16 @@ pub async fn serve(
     directory: PathBuf,
     demo: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    serve_until(listener, directory, demo, std::future::pending()).await
+}
+
+/// Run an embedded service until its host closes the window.
+pub async fn serve_until(
+    listener: TcpListener,
+    directory: PathBuf,
+    demo: bool,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if listener.local_addr()?.ip() != Ipv4Addr::LOCALHOST {
         return Err("PeekBead requires a loopback listener.".into());
     }
@@ -547,10 +557,18 @@ pub async fn serve(
         Ok::<_, reqwest::Error>((app, controller))
     })
     .await??;
+    serve_display(listener, app, controller, shutdown).await?;
+    Ok(())
+}
+
+async fn serve_display(
+    listener: TcpListener,
+    app: App,
+    controller: Option<brightness::Controller>,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    let demo = app.model().demo;
     let mut tasks = tokio::task::JoinSet::new();
-    if let Some(controller) = controller {
-        tasks.spawn(controller.run(app.clone()));
-    }
     tasks.spawn(jellyfin_screen::poll(app.clone(), demo));
     tasks.spawn(jellyfin_screen::poll_album(app.clone()));
     tasks.spawn(art_mode::collect(app.clone()));
@@ -559,8 +577,26 @@ pub async fn serve(
     if !demo {
         tasks.spawn(services::poll(app.clone()));
     }
-    axum::serve(listener, router(app)).await?;
-    Ok(())
+    // Never cancel an in-flight panel write. Stop accepting requests, then wait
+    // for the same controller to apply the non-Art level before the host exits.
+    let stop = Notify::new();
+    let routes = router(app.clone());
+    let server = async {
+        let result = tokio::select! {
+            result = axum::serve(listener, routes) => result,
+            _ = shutdown => Ok(()),
+        };
+        stop.notify_one();
+        result
+    };
+    let display = async {
+        if let Some(controller) = controller {
+            controller.run(app, stop.notified()).await?;
+        }
+        Ok(())
+    };
+    let (served, restored) = tokio::join!(server, display);
+    served.and(restored)
 }
 
 pub fn settings_directory() -> PathBuf {
