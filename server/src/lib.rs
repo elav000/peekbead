@@ -1,5 +1,6 @@
 mod art_cache;
 mod art_mode;
+mod brightness;
 mod glance;
 mod jellyfin;
 mod jellyfin_screen;
@@ -133,6 +134,7 @@ fn appearance(path: &Path) -> Value {
 struct Model {
     demo: bool,
     appearance: Value,
+    brightness: Option<brightness::Brightness>,
     art_mode: art_mode::ArtMode,
     jellyfin: jellyfin_screen::Jellyfin,
     glance: glance::Glance,
@@ -148,6 +150,7 @@ impl Model {
             Self {
                 demo,
                 appearance: appearance(&directory.join("appearance.json")),
+                brightness: None,
                 jellyfin,
                 art_mode,
                 glance: glance::Glance::new(&directory.join("clock-weather.json")),
@@ -172,6 +175,10 @@ impl Model {
         value["titleScroll"] = self.appearance["titleScroll"].clone();
         value["playbackLayout"] = self.appearance["layout"].clone();
         value["artMode"] = self.art_mode.snapshot();
+        value["brightness"] = self
+            .brightness
+            .as_ref()
+            .map_or(Value::Null, brightness::Brightness::snapshot);
         value["glance"] = self.glance.snapshot();
         value["services"] = self.services.snapshot();
         Message::text(value.to_string())
@@ -214,6 +221,7 @@ struct Display {
     updated: watch::Sender<u64>,
     jellyfin_changed: watch::Sender<u64>,
     playback_refresh: Notify,
+    brightness_changed: Notify,
     services_changed: Notify,
     weather_changed: Notify,
 }
@@ -234,6 +242,7 @@ impl Display {
             updated: watch::channel(0).0,
             jellyfin_changed: watch::channel(0).0,
             playback_refresh: Notify::new(),
+            brightness_changed: Notify::new(),
             services_changed: Notify::new(),
             weather_changed: Notify::new(),
         }))
@@ -251,13 +260,21 @@ impl Display {
 struct Viewer {
     app: App,
     showing: bool,
+    art_visible: bool,
 }
 
 impl Viewer {
-    fn set(&mut self, showing: bool) {
+    fn set(&mut self, showing: bool, art_visible: bool) {
+        let mut model = self.app.model();
+        if self.art_visible != art_visible
+            && let Some(state) = &mut model.brightness
+        {
+            self.art_visible = art_visible;
+            state.set_viewer(art_visible);
+            self.app.brightness_changed.notify_one();
+        }
         if self.showing != showing {
             self.showing = showing;
-            let mut model = self.app.model();
             if model.jellyfin.set_viewer(showing) {
                 self.app
                     .jellyfin_changed
@@ -270,7 +287,7 @@ impl Viewer {
 
 impl Drop for Viewer {
     fn drop(&mut self) {
-        self.set(false);
+        self.set(false, false);
     }
 }
 
@@ -324,6 +341,7 @@ async fn send_snapshots(app: App, mut socket: WebSocket) {
     let mut viewer = Viewer {
         app: app.clone(),
         showing: false,
+        art_visible: false,
     };
     let mut updated = app.updated.subscribe();
     updated.mark_changed();
@@ -339,7 +357,7 @@ async fn send_snapshots(app: App, mut socket: WebSocket) {
                         && let Some(screen) = value.get("screen")
                         && (screen.is_string() || screen.is_null())
                     {
-                        viewer.set(screen == "jellyfin");
+                        viewer.set(screen == "jellyfin", value["artVisible"] == true);
                     }
                 }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
@@ -364,6 +382,7 @@ async fn commands(
                 | "jellyfin-updates"
                 | "services"
                 | "art-mode"
+                | "brightness"
                 | "art-search"
                 | "art-pin"
                 | "clock-weather"
@@ -402,6 +421,10 @@ async fn run_command(app: &App, command: &str, payload: &Value) -> ApiResult {
         "playback" => return jellyfin_screen::playback(app, payload).await,
         "weather-search" => return glance::search(&app.client, payload).await,
         "art-mode" => art_mode::change(app.clone(), payload.clone()).await?,
+        "brightness" => {
+            brightness::change(app, payload.clone()).await?;
+            return Ok(json!({"ok": true}));
+        }
         "art-search" => return art_mode::search(app, payload).await,
         "art-pin" => return art_mode::pin(app, payload).await,
         "setup" => jellyfin_screen::setup(app, payload)?,
@@ -507,8 +530,16 @@ pub async fn serve(
     if listener.local_addr()?.ip() != Ipv4Addr::LOCALHOST {
         return Err("PeekBead requires a loopback listener.".into());
     }
-    let app = tokio::task::spawn_blocking(move || Display::new(directory, demo)).await??;
+    let (app, controller) = tokio::task::spawn_blocking(move || {
+        let app = Display::new(directory, demo)?;
+        let controller = brightness::Controller::discover(&app);
+        Ok::<_, reqwest::Error>((app, controller))
+    })
+    .await??;
     let mut tasks = tokio::task::JoinSet::new();
+    if let Some(controller) = controller {
+        tasks.spawn(controller.run(app.clone()));
+    }
     tasks.spawn(jellyfin_screen::poll(app.clone(), demo));
     tasks.spawn(jellyfin_screen::poll_album(app.clone()));
     tasks.spawn(art_mode::collect(app.clone()));

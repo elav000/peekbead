@@ -514,6 +514,22 @@ async fn services_updates_are_independent_of_playback_viewers() {
 }
 
 #[tokio::test]
+async fn brightness_is_unavailable_in_demo_and_isolated_servers() {
+    for demo in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, task) = kiosk(temp.path(), demo).await;
+        let mut socket = websocket(&base).await;
+        let initial = snapshot(&mut socket, Duration::from_secs(1), |_| true).await;
+        assert_eq!(initial.get("brightness"), Some(&Value::Null));
+        let prefs = json!({"normal":40, "artEnabled":false, "art":50,
+            "nightEnabled":false, "night":15, "start":"22:00", "end":"07:00"});
+        assert_eq!(command(&base, "brightness", prefs).await.status(), 503);
+        assert!(!temp.path().join("brightness.json").exists());
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn art_mode_preferences() {
     let temp = tempfile::tempdir().unwrap();
     let (base, task) = kiosk(temp.path(), false).await;
