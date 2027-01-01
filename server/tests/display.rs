@@ -813,6 +813,55 @@ async fn library_cache_paused_first_sight_survives_restart_without_renewal_or_re
 }
 
 #[tokio::test]
+async fn library_cache_paused_retry_retains_real_play_after_confirmed_removal() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = art_server(temp.path()).await;
+    fake.fail_first.store(true, Ordering::Relaxed);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let mut socket = pin_desk(&base).await;
+    timeout(ART_WAIT, async {
+        while fake.fail_first.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(cover_ids(&base).await.is_empty());
+    socket.close(None).await.unwrap();
+    task.abort();
+
+    // Day 90: an album removed on day 2 played on day 89, but its JPEG failed.
+    let now = chrono::Utc::now().timestamp();
+    let removed = now - 88 * 86_400;
+    let played = now - 86_400;
+    let root = art_root(temp.path());
+    let index = root.join("index.json");
+    std::fs::write(
+        &index,
+        json!({"covers":[], "confirmed":{(PICKER_ALBUM):removed}}).to_string(),
+    )
+    .unwrap();
+    let path = root.join("last-play.json");
+    let mut last: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    last["played"] = json!(played);
+    std::fs::write(&path, last.to_string()).unwrap();
+
+    fake.play("first", "v1", true);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let _socket = pin_desk(&base).await;
+    wait_for_cover(&base, "").await;
+    let saved: Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    let cover = &saved["covers"][0];
+    assert_eq!(cover["removed"], removed);
+    assert_eq!(cover["played"], played);
+    let last: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(last["paused_since"], played);
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 2);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn library_cache_paused_revision_uses_newer_confirmed_removal() {
     let temp = tempfile::tempdir().unwrap();
     let (fake, _, upstream) = art_server(temp.path()).await;

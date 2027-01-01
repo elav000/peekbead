@@ -160,6 +160,13 @@ struct LastPlay {
     paused_since: Option<u64>,
 }
 
+struct PendingCover {
+    artwork: Artwork,
+    start: u64,
+    played: u64,
+    version: u64,
+}
+
 // All archive operations run on blocking workers. Lock the archive before briefly checking
 // the model, never the other way around: replacement must serialize with in-flight writes.
 pub struct Archive {
@@ -221,7 +228,7 @@ impl Archive {
         observed: u64,
         sequence: u64,
         days: u32,
-    ) -> Option<(Play, u64, u64)> {
+    ) -> Option<PendingCover> {
         let path = self.root.join("last-play.json");
         let Some(play) = play else {
             // A transient offline report must not reset an old pause's expiry guard.
@@ -250,9 +257,10 @@ impl Archive {
                 .as_ref()
                 .filter(|last| last.identity == play.identity);
             let last = if play.paused {
+                // A matching play can be newer than the cache if its download failed.
                 let start = cache
                     .age_start(album)
-                    .or_else(|| previous.map(|last| last.played))
+                    .max(previous.map(|last| last.played))
                     .unwrap_or(observed);
                 LastPlay {
                     identity: identity.to_owned(),
@@ -270,14 +278,19 @@ impl Archive {
             self.last = Some(last);
         }
         let last = self.last.as_ref()?;
-        let start = last.paused_since.unwrap_or(last.played);
+        let start = last.paused_since.unwrap_or_default().max(last.played);
         if expired(cache, album, start, days)
-            || cache.touch(album, revision, if play.paused { 0 } else { start })
+            || cache.touch(album, revision, last.played)
             || cache.pinned_after(album, sequence)
         {
             return None;
         }
-        Some((play, start, cache.version()))
+        Some(PendingCover {
+            artwork: play.artwork,
+            start,
+            played: last.played,
+            version: cache.version(),
+        })
     }
 }
 
@@ -590,26 +603,26 @@ async fn save_play(app: &App, observation: Observation) -> bool {
     let Some(pending) = pending else {
         return false;
     };
-    let Some((play, start, version)) = pending else {
+    let Some(pending) = pending else {
         return true;
     };
-    let result = connection.artwork(&app.client, &play.artwork).await;
+    let result = connection.artwork(&app.client, &pending.artwork).await;
     let Ok((bytes, _)) = check_response(app, &generation, result).await else {
         return false;
     };
-    let image = prepare_cover(&play.artwork, bytes).await;
+    let image = prepare_cover(&pending.artwork, bytes).await;
     with_archive(app, &generation, move |archive, days, _| {
-        let (album, revision) = cover_key(&play.artwork);
+        let (album, revision) = cover_key(&pending.artwork);
         archive.cache.as_mut().is_some_and(|cache| {
             // A superseded observation is handled, not a failed fetch to retry.
-            expired(cache, album, start, days)
-                || cache.touch(album, revision, if play.paused { 0 } else { start })
-                || cache.superseded(album, version)
+            expired(cache, album, pending.start, days)
+                || cache.touch(album, revision, pending.played)
+                || cache.superseded(album, pending.version)
                 || image.is_some_and(|image| {
-                    if play.paused {
-                        cache.store_selected(image, start).is_ok()
+                    if pending.played == 0 {
+                        cache.store_selected(image, pending.start).is_ok()
                     } else {
-                        cache.store_played(image, start).is_ok()
+                        cache.store_played(image, pending.played).is_ok()
                     }
                 })
         })

@@ -314,6 +314,8 @@ impl ArtCache {
         if let Some(old) = self.album(&cover.album) {
             cover.member = old.member;
             cover.removed = old.removed;
+            // A stale pause guard must not shorten a newer manual save's lifetime.
+            cover.added = cover.added.max(old.added);
             cover.played = cover.played.max(old.played);
         } else if let Some(removed) = self.confirmed.get(&cover.album) {
             cover.member = removed.is_none();
@@ -626,6 +628,31 @@ mod tests {
         assert!(cache.has_revision("a", "v1"));
         assert!(cache.has_revision("b", "v1"));
         cache.prune(186 * DAY, 90, super::MAX_BYTES);
+        assert_eq!(cache.stats(), (0, 0));
+    }
+
+    #[test]
+    fn library_cache_paused_revision_preserves_newer_manual_save() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let mut cache = ArtCache::open(root.clone(), DAY, 90).unwrap();
+        cache
+            .store_selected(library_art("a", "paused"), DAY)
+            .unwrap();
+        cache.prune(91 * DAY, 90, super::MAX_BYTES);
+        assert_eq!(cache.stats(), (0, 0));
+        cache
+            .store_selected(library_art("a", "manual"), 92 * DAY)
+            .unwrap();
+        // The day-93 revision still carries the original day-1 pause guard.
+        cache
+            .store_selected(library_art("a", "revised"), DAY)
+            .unwrap();
+        assert_eq!(cache.age_start("a"), Some(92 * DAY));
+        assert_eq!(cache.album("a").unwrap().played, 0);
+        let mut cache = ArtCache::open(root, 182 * DAY - 1, 90).unwrap();
+        assert!(cache.has_revision("a", "revised"));
+        cache.prune(182 * DAY, 90, super::MAX_BYTES);
         assert_eq!(cache.stats(), (0, 0));
     }
 
