@@ -142,6 +142,7 @@ pub struct ArtCache {
     root: PathBuf,
     days: u32,
     limit: u64,
+    free_space: fn(&Path) -> io::Result<u64>,
     covers: Vec<Cover>,
     confirmed: Confirmed,
     albums: HashMap<String, usize>,
@@ -196,6 +197,7 @@ impl ArtCache {
             root,
             days,
             limit: MAX_BYTES,
+            free_space: available_bytes,
             covers: Vec::new(),
             confirmed,
             albums: HashMap::new(),
@@ -317,7 +319,19 @@ impl ArtCache {
         }
         next.retain(|cover| !cover.expired(now, self.days));
         if changed || next.len() != self.covers.len() {
-            save_index(&self.root, &next, &confirmed)?;
+            // A full archive can still learn about albums without admitting JPEGs.
+            // Reserve space for that growth, but allow a smaller index to reclaim space.
+            let previous = match fs::metadata(self.root.join("index.json")) {
+                Ok(file) => file.len(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+                Err(error) => return Err(error),
+            };
+            write_index(&self.root, &next, &confirmed, |staged| {
+                if staged.metadata()?.len() > previous {
+                    check_space((self.free_space)(&self.root)?, 0)?;
+                }
+                Ok(())
+            })?;
             self.confirmed = confirmed;
             self.install(next);
         }
@@ -412,7 +426,7 @@ impl ArtCache {
     fn commit(&mut self, pending: Vec<LibraryCover>, now: u64) -> io::Result<()> {
         // Replacements coexist with the old JPEGs until atomic publication.
         let staging_bytes = pending.iter().map(|image| image.cover.size).sum();
-        check_space(available_bytes(&self.root)?, staging_bytes)?;
+        check_space((self.free_space)(&self.root)?, staging_bytes)?;
         let mut next = self.covers.clone();
         let mut files = HashMap::with_capacity(pending.len());
         for LibraryCover { cover, jpeg } in pending {
@@ -442,7 +456,9 @@ impl ArtCache {
                 file.as_file().sync_all()?;
                 file.persist(path)?;
             }
-            write_index(&self.root, &next, &self.confirmed, true)
+            write_index(&self.root, &next, &self.confirmed, |_| {
+                check_space((self.free_space)(&self.root)?, 0)
+            })
         })();
         if let Err(error) = result {
             for (path, _) in files.into_values() {
@@ -563,14 +579,14 @@ impl ArtCache {
 
 // Unlike small preferences, a library index needs buffered serialization.
 fn save_index(root: &Path, covers: &[Cover], confirmed: &Confirmed) -> io::Result<()> {
-    write_index(root, covers, confirmed, false)
+    write_index(root, covers, confirmed, |_| Ok(()))
 }
 
 fn write_index(
     root: &Path,
     covers: &[Cover],
     confirmed: &Confirmed,
-    importing: bool,
+    before_publish: impl FnOnce(&fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut file = NamedTempFile::new_in(root)?;
     let mut writer = BufWriter::new(&mut file);
@@ -583,9 +599,7 @@ fn write_index(
     writer.flush()?;
     drop(writer);
     file.as_file().sync_all()?;
-    if importing {
-        check_space(available_bytes(root)?, 0)?;
-    }
+    before_publish(file.as_file())?;
     file.persist(root.join("index.json"))?;
     Ok(())
 }
@@ -656,6 +670,35 @@ mod tests {
 
     fn library_art(album: &str, revision: &str) -> super::LibraryCover {
         super::LibraryCover::prepare(album, revision, &png(8)).unwrap()
+    }
+
+    #[test]
+    fn art_library_growing_reconciliation_rolls_back_below_reserve() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let mut cache = ArtCache::open(root.clone(), DAY, 90).unwrap();
+        cache
+            .import_batch(vec![library_art("a", "v1")], 0, DAY)
+            .unwrap();
+        cache.reconcile(&["a".into()].into(), DAY).unwrap();
+        let original = fs::read(root.join("index.json")).unwrap();
+        let ids = cache.ids();
+        cache.free_space = |_| Ok(super::DISK_RESERVE - 1);
+        assert!(
+            matches!(cache.import_batch(vec![library_art("b", "v1")], 0, 2 * DAY),
+            Err(error) if error.kind() == std::io::ErrorKind::StorageFull)
+        );
+        let next = ["b".into(), "c".into()].into();
+        let error = cache.reconcile(&next, 2 * DAY).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        assert!(cache.member("a"));
+        assert!(!cache.member("b"));
+        assert_eq!(fs::read(root.join("index.json")).unwrap(), original);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        let cache = ArtCache::open(root, 95 * DAY, 90).unwrap();
+        assert_eq!(cache.ids(), ids);
+        assert!(cache.member("a"));
+        assert!(!cache.member("b"));
     }
 
     #[test]

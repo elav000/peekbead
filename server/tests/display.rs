@@ -2136,6 +2136,42 @@ async fn art_library_partial_pages_no_reconcile_restart_resumes_and_401_denies()
 }
 
 #[tokio::test]
+async fn art_library_mismatched_page_offset_cannot_remove_a_member() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = library_server(temp.path()).await;
+    let albums: Vec<_> = (1..=4)
+        .map(|i| library_album(&format!("{i:032x}"), "tiny"))
+        .collect();
+    let mut second = page(albums[2..].to_vec(), 4);
+    second["StartIndex"] = json!(2);
+    *fake.pages.lock().unwrap() = vec![(0, page(albums[..2].to_vec(), 4)), (2, second)];
+    let (base, task) = kiosk(temp.path(), false).await;
+    let done = library_state(&base, |s| s["lastSync"].is_u64()).await;
+    let before = library_index(temp.path());
+    assert_eq!(before["confirmed"].as_object().unwrap().len(), 4);
+    // [A,B] + [B,C] includes a new ID and reaches the reported total, but skips D.
+    let mut overlap = page(albums[1..3].to_vec(), 4);
+    overlap["StartIndex"] = json!(1);
+    fake.pages.lock().unwrap()[1].1 = overlap;
+    library_action(
+        &base,
+        &done["artMode"]["generation"],
+        json!({"action":"sync"}),
+    )
+    .await;
+    let stopped = library_state(&base, |s| s["state"] != "syncing").await;
+    assert_eq!(stopped["artLibrary"]["state"], "partial");
+    assert_eq!(stopped["artLibrary"]["processed"], 2);
+    assert_eq!(
+        stopped["artLibrary"]["lastSync"],
+        done["artLibrary"]["lastSync"]
+    );
+    assert_eq!(library_index(temp.path()), before);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn art_library_clear_cancels_import_and_collection_and_persists_switches() {
     let temp = tempfile::tempdir().unwrap();
     let (fake, _, upstream) = library_server(temp.path()).await;

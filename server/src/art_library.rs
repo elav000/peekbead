@@ -424,6 +424,7 @@ impl Scan {
         let outcome = self.list(&mut progress).await;
         progress.state = match outcome {
             Ok(state) => state,
+            Err(ref error) if error.kind() == io::ErrorKind::StorageFull => State::Full,
             Err(_) => {
                 progress.failed += 1;
                 if progress.processed == 0 {

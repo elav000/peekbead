@@ -256,7 +256,10 @@ impl Connection {
         let parse = || {
             let items = result["Items"].as_array()?;
             let total = usize::try_from(result["TotalRecordCount"].as_u64()?).ok()?;
-            if items.len() > LIMIT
+            if result
+                .get("StartIndex")
+                .is_some_and(|offset| offset.as_u64() != Some(start as u64))
+                || items.len() > LIMIT
                 || start.checked_add(items.len())? > total
                 || (items.is_empty() && start < total)
             {
