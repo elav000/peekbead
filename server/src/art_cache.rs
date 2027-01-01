@@ -17,6 +17,25 @@ use uuid::Uuid;
 pub const MAX_BYTES: u64 = 2_000_000_000;
 const MAX_IMAGE_BYTES: u64 = 2 * 1024 * 1024;
 pub const IMPORT_BATCH_SIZE: usize = 16;
+const DISK_RESERVE: u64 = 512 * 1024 * 1024;
+
+#[cfg(unix)]
+fn available_bytes(root: &Path) -> io::Result<u64> {
+    let fs = rustix::fs::statvfs(root)?;
+    Ok(fs.f_bavail.saturating_mul(fs.f_frsize))
+}
+
+#[cfg(not(unix))]
+fn available_bytes(_: &Path) -> io::Result<u64> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn check_space(available: u64, pending: u64) -> io::Result<()> {
+    if available < DISK_RESERVE.saturating_add(pending) {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    Ok(())
+}
 
 // Publish the last complete listing atomically with the covers. Older indexes
 // and archives without a listing use the original array format.
@@ -191,6 +210,13 @@ impl ArtCache {
 
     pub fn stats(&self) -> (usize, u64) {
         (self.covers.len(), self.bytes)
+    }
+
+    pub fn clear(&mut self) -> io::Result<()> {
+        save_index(&self.root, &[], &Confirmed::new())?;
+        self.confirmed.clear();
+        self.install(Vec::new());
+        Ok(())
     }
 
     fn album(&self, album: &str) -> Option<&Cover> {
@@ -384,6 +410,9 @@ impl ArtCache {
     }
 
     fn commit(&mut self, pending: Vec<LibraryCover>, now: u64) -> io::Result<()> {
+        // Replacements coexist with the old JPEGs until atomic publication.
+        let staging_bytes = pending.iter().map(|image| image.cover.size).sum();
+        check_space(available_bytes(&self.root)?, staging_bytes)?;
         let mut next = self.covers.clone();
         let mut files = HashMap::with_capacity(pending.len());
         for LibraryCover { cover, jpeg } in pending {
@@ -413,7 +442,7 @@ impl ArtCache {
                 file.as_file().sync_all()?;
                 file.persist(path)?;
             }
-            save_index(&self.root, &next, &self.confirmed)
+            write_index(&self.root, &next, &self.confirmed, true)
         })();
         if let Err(error) = result {
             for (path, _) in files.into_values() {
@@ -534,6 +563,15 @@ impl ArtCache {
 
 // Unlike small preferences, a library index needs buffered serialization.
 fn save_index(root: &Path, covers: &[Cover], confirmed: &Confirmed) -> io::Result<()> {
+    write_index(root, covers, confirmed, false)
+}
+
+fn write_index(
+    root: &Path,
+    covers: &[Cover],
+    confirmed: &Confirmed,
+    importing: bool,
+) -> io::Result<()> {
     let mut file = NamedTempFile::new_in(root)?;
     let mut writer = BufWriter::new(&mut file);
     let index = if confirmed.is_empty() {
@@ -545,6 +583,9 @@ fn save_index(root: &Path, covers: &[Cover], confirmed: &Confirmed) -> io::Resul
     writer.flush()?;
     drop(writer);
     file.as_file().sync_all()?;
+    if importing {
+        check_space(available_bytes(root)?, 0)?;
+    }
     file.persist(root.join("index.json"))?;
     Ok(())
 }
@@ -593,6 +634,16 @@ mod tests {
                 None,
             )
         }
+    }
+
+    #[test]
+    fn art_library_reserves_space_including_pending_replacements() {
+        let available = 512 * 1024 * 1024 + 1024;
+        assert!(super::check_space(available, 1024).is_ok());
+        assert_eq!(
+            super::check_space(available, 1025).unwrap_err().kind(),
+            std::io::ErrorKind::StorageFull
+        );
     }
 
     fn png(width: u32) -> Vec<u8> {

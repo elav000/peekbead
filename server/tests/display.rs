@@ -567,6 +567,8 @@ async fn art_mode_preferences() {
 
 #[derive(Default)]
 struct ArtServer {
+    pages: std::sync::Mutex<Vec<(usize, Value)>>,
+    listings: std::sync::Mutex<Vec<Value>>,
     session: std::sync::Mutex<Value>,
     searches: std::sync::Mutex<Vec<Value>>,
     playback: AtomicUsize,
@@ -598,6 +600,36 @@ async fn album_search(
     headers: HeaderMap,
     Query(query): Query<Value>,
 ) -> Result<Json<Value>, StatusCode> {
+    if query["searchTerm"].is_null() {
+        let user = query["userId"].as_str().unwrap();
+        let token = if user == "other" {
+            "new-token"
+        } else {
+            "test-token"
+        };
+        assert!(
+            headers["authorization"]
+                .to_str()
+                .unwrap()
+                .contains(&format!("Token=\"{token}\""))
+        );
+        fake.listings.lock().unwrap().push(query.clone());
+        let start = query["startIndex"]
+            .as_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let pages = fake.pages.lock().unwrap();
+        let page = pages
+            .iter()
+            .find(|(i, _)| *i == start)
+            .map(|(_, p)| p.clone())
+            .unwrap_or(json!({"Items":[],"TotalRecordCount":0}));
+        return match page.as_u64() {
+            Some(code) => Err(StatusCode::from_u16(code as u16).unwrap()),
+            None => Ok(Json(page)),
+        };
+    }
     assert!(
         headers["authorization"]
             .to_str()
@@ -637,6 +669,38 @@ async fn album_search(
 }
 
 async fn art_server(temp: &Path) -> (Arc<ArtServer>, String, JoinHandle<()>) {
+    let fixture = library_server(temp).await;
+    // Existing picker/collector tests exercise only foreground requests.
+    use sha2::{Digest, Sha256};
+    let identity = (
+        &fixture.1,
+        "listener",
+        "peekbead",
+        "test-token",
+        false,
+        false,
+    );
+    let scope = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&identity).unwrap())
+    );
+    let root = temp.join("cache/art-mode").join(scope);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("access.json"),
+        json!({"available":true,"generation":uuid::Uuid::new_v4().simple().to_string()})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("art-library.json"),
+        r#"{"automatic":false,"collectPlaying":true}"#,
+    )
+    .unwrap();
+    fixture
+}
+
+async fn library_server(temp: &Path) -> (Arc<ArtServer>, String, JoinHandle<()>) {
     let upstream = listener().await;
     let url = format!("http://{}", upstream.local_addr().unwrap());
     let fake = Arc::new(ArtServer::default());
@@ -674,6 +738,11 @@ async fn art_server(temp: &Path) -> (Arc<ArtServer>, String, JoinHandle<()>) {
             if fake.fail_first.swap(false, Ordering::Relaxed) {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
+            if query["tag"] == "tiny" {
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::RgbImage::new(8,8).write_to(&mut png,image::ImageFormat::Png).unwrap();
+                return Ok(([("content-type", "image/png")],png.into_inner()));
+            }
             if query["tag"] == "unauthorized" {
                 *fake.session.lock().unwrap() = json!(503);
                 return Err(StatusCode::UNAUTHORIZED);
@@ -685,7 +754,7 @@ async fn art_server(temp: &Path) -> (Arc<ArtServer>, String, JoinHandle<()>) {
                 fake.delayed.notify_one();
                 fake.release.notified().await;
             }
-            Ok(([("content-type", "image/webp")], include_bytes!("../../web/demo-cover.webp").as_slice()))
+            Ok(([("content-type", "image/webp")], include_bytes!("../../web/demo-cover.webp").to_vec()))
         }))
         .route("/QuickConnect/Initiate", post(|| async { Json(json!({"Secret":"secret","Code":"123456"})) }))
         .route("/QuickConnect/Connect", get(|| async { Json(json!({"Authenticated":true})) }))
@@ -1918,6 +1987,397 @@ async fn art_picker_discards_in_flight_search_and_pin_on_connection_change() {
         400
     );
     assert!(cover_ids(&base).await.is_empty());
+    task.abort();
+    upstream.abort();
+}
+
+fn library_album(id: &str, tag: &str) -> Value {
+    json!({"Id":id,"Type":"MusicAlbum","Name":"Album","ImageTags":{"Primary":tag}})
+}
+
+fn page(items: Vec<Value>, total: usize) -> Value {
+    json!({"Items":items,"TotalRecordCount":total})
+}
+
+async fn library_action(base: &str, generation: &Value, mut body: Value) {
+    body["generation"] = generation.clone();
+    assert_eq!(command(base, "art-library", body).await.status(), 200);
+}
+
+async fn library_state(base: &str, matches: impl Fn(&Value) -> bool) -> Value {
+    snapshot(&mut websocket(base).await, ART_WAIT, |s| {
+        matches(&s["artLibrary"])
+    })
+    .await
+}
+
+fn library_index(temp: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(art_root(temp).join("index.json")).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn art_library_initial_incremental_pages_and_paused_playback_share_revisions() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = library_server(temp.path()).await;
+    let album = library_album("22222222-2222-2222-2222-222222222222", "v1");
+    let other = library_album("33333333333333333333333333333333", "v2");
+    *fake.pages.lock().unwrap() = vec![
+        (0, page(vec![album.clone(), album.clone()], 4)),
+        (2, page(vec![album, other], 4)),
+    ];
+    let (base, task) = kiosk(temp.path(), false).await;
+    let initial = library_state(&base, |s| s["lastSync"].is_u64()).await;
+    let generation = &initial["artMode"]["generation"];
+    let state = &initial["artLibrary"];
+    assert_eq!(state["automatic"], true);
+    assert_eq!(state["collectPlaying"], true);
+    assert_eq!(state["count"], 2);
+    assert_eq!(state["processed"], 4);
+    assert_eq!(state["total"], 4);
+    assert_eq!(state["failed"], 0);
+    assert_eq!(state["limitBytes"], 2_000_000_000);
+    assert!(state["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 2);
+    {
+        let listings = fake.listings.lock().unwrap();
+        assert_eq!(listings.len(), 2);
+        for (q, start) in listings.iter().zip(["0", "2"]) {
+            assert_eq!(q["userId"], "listener");
+            assert_eq!(q["includeItemTypes"], "MusicAlbum");
+            assert_eq!(q["recursive"], "true");
+            assert_eq!(q["limit"], "100");
+            assert_eq!(q["startIndex"], start);
+            assert!(q["imageTypes"].is_null());
+        }
+    }
+    fake.play("track", "v1", true);
+    let _socket = pin_desk(&base).await;
+    timeout(ART_WAIT, async {
+        while !art_root(temp.path()).join("last-play.json").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    library_action(&base, generation, json!({"action":"sync"})).await;
+    library_state(&base, |s| {
+        s["state"] == "idle" && fake.listings.lock().unwrap().len() >= 4
+    })
+    .await;
+    let second_run_image_requests = fake.requests.load(Ordering::Relaxed) - 2;
+    assert_eq!(second_run_image_requests, 0);
+    fake.pages.lock().unwrap()[1].1["Items"][1]["ImageTags"]["Primary"] = json!("v3");
+    library_action(&base, generation, json!({"action":"sync"})).await;
+    library_state(&base, |s| {
+        s["state"] == "idle" && fake.listings.lock().unwrap().len() >= 6
+    })
+    .await;
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 3);
+    assert_eq!(fake.playback.load(Ordering::Relaxed), 0);
+    assert!(
+        library_index(temp.path())["covers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["played"] == 0)
+    );
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_library_partial_pages_no_reconcile_restart_resumes_and_401_denies() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = library_server(temp.path()).await;
+    let first = library_album(PICKER_ALBUM, "v1");
+    let other = library_album("33333333333333333333333333333333", "v1");
+    *fake.pages.lock().unwrap() = vec![(0, page(vec![first.clone()], 2)), (1, json!(503))];
+    let (base, task) = kiosk(temp.path(), false).await;
+    let partial = library_state(&base, |s| s["state"] == "partial").await;
+    assert_eq!(partial["artLibrary"]["count"], 1);
+    assert!(partial["artLibrary"]["lastSync"].is_null());
+    task.abort();
+    let _ = task.await;
+    fake.pages.lock().unwrap()[1].1 = page(vec![other.clone()], 2);
+    let (base, task) = kiosk(temp.path(), false).await;
+    let done = library_state(&base, |s| s["lastSync"].is_u64()).await;
+    let generation = &done["artMode"]["generation"];
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 2);
+    for broken in [
+        json!(500),
+        page(vec![other.clone()], 2),
+        page(vec![], 2),
+        page(vec![json!({"Id":"../bad"})], 2),
+    ] {
+        *fake.pages.lock().unwrap() = vec![(0, page(vec![other.clone()], 2)), (1, broken)];
+        library_action(&base, generation, json!({"action":"sync"})).await;
+        library_state(&base, |s| s["state"] == "partial").await;
+        assert_eq!(
+            library_index(temp.path())["confirmed"][PICKER_ALBUM],
+            Value::Null
+        );
+        assert!(
+            library_index(temp.path())["covers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["member"] == true)
+        );
+    }
+    *fake.pages.lock().unwrap() = vec![(0, json!(401))];
+    library_action(&base, generation, json!({"action":"sync"})).await;
+    snapshot(&mut websocket(&base).await, ART_WAIT, |s| {
+        s["artMode"]["available"] == false
+    })
+    .await;
+    assert_eq!(art_get(&base, "").await.status(), 403);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_library_clear_cancels_import_and_collection_and_persists_switches() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = library_server(temp.path()).await;
+    *fake.pages.lock().unwrap() = vec![(0, page(vec![library_album(PICKER_ALBUM, "delayed")], 1))];
+    let (base, task) = kiosk(temp.path(), false).await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    let mut socket = pin_desk(&base).await;
+    wait_for_cover(&base, "").await;
+    let state = library_state(&base, |s| s["count"] == 1).await;
+    let generation = &state["artMode"]["generation"];
+    fake.play("second", "delayed", true);
+    repoll(&mut socket, "ready").await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    library_action(&base, generation, json!({"action":"clear"})).await;
+    fake.release.notify_waiters();
+    assert_eq!(
+        command(
+            &base,
+            "art-library",
+            json!({"action":"sync","generation":generation})
+        )
+        .await
+        .status(),
+        403
+    );
+    let cleared = library_state(&base, |s| {
+        s["automatic"] == false && s["collectPlaying"] == false && s["count"] == 0
+    })
+    .await;
+    assert!(cleared["artLibrary"]["lastSync"].is_null());
+    assert!(!art_root(temp.path()).join("last-play.json").exists());
+    assert!(cover_ids(&base).await.is_empty());
+    task.abort();
+    let _ = task.await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let state = library_state(&base, |s| {
+        s["automatic"] == false && s["collectPlaying"] == false
+    })
+    .await;
+    let generation = &state["artMode"]["generation"];
+    assert!(cover_ids(&base).await.is_empty());
+    assert_eq!(
+        command(
+            &base,
+            "art-library",
+            json!({"action":"configure","automatic":true,"generation":generation})
+        )
+        .await
+        .status(),
+        400
+    );
+    fake.play("third", "v3", true);
+    let _socket = pin_desk(&base).await;
+    library_action(
+        &base,
+        generation,
+        json!({"action":"configure","automatic":false,"collectPlaying":true}),
+    )
+    .await;
+    wait_for_cover(&base, "").await;
+    assert_eq!(fake.listings.lock().unwrap().len(), 1);
+    assert_eq!(fake.playback.load(Ordering::Relaxed), 0);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_library_pin_wins_and_disable_cancels_delayed_bulk() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = library_server(temp.path()).await;
+    *fake.pages.lock().unwrap() = vec![(0, page(vec![library_album(PICKER_ALBUM, "delayed")], 1))];
+    let (base, task) = kiosk(temp.path(), false).await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    let state = library_state(&base, |s| s["state"] == "syncing").await;
+    let generation = &state["artMode"]["generation"];
+    let albums = search(&base, generation, "pinned").await;
+    let pinned: Value = pin_art(&base, generation, albums[0]["id"].as_str().unwrap())
+        .await
+        .json()
+        .await
+        .unwrap();
+    fake.release.notify_one();
+    library_state(&base, |s| s["lastSync"].is_u64()).await;
+    assert_pinned_cover(&base, &pinned).await;
+    library_action(&base, generation, json!({"action":"sync"})).await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    library_action(
+        &base,
+        generation,
+        json!({"action":"configure","automatic":false,"collectPlaying":false}),
+    )
+    .await;
+    fake.release.notify_one();
+    fake.pages.lock().unwrap().clear();
+    library_action(&base, generation, json!({"action":"sync"})).await;
+    library_state(&base, |s| {
+        s["state"] == "idle" && fake.listings.lock().unwrap().len() >= 3
+    })
+    .await;
+    assert_pinned_cover(&base, &pinned).await;
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_library_connection_replacement_discards_old_download() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, url, upstream) = library_server(temp.path()).await;
+    *fake.pages.lock().unwrap() = vec![(0, page(vec![library_album(PICKER_ALBUM, "delayed")], 1))];
+    let (base, task) = kiosk(temp.path(), false).await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    fake.pages.lock().unwrap().clear();
+    let old_root = art_root(temp.path());
+    assert_eq!(
+        command(&base, "setup", json!({"action":"start","url":url}))
+            .await
+            .status(),
+        200
+    );
+    snapshot(&mut websocket(&base).await, Duration::from_secs(5), |s| {
+        s["setup"]["state"] == "done"
+    })
+    .await;
+    fake.release.notify_one();
+    library_state(&base, |s| s["lastSync"].is_u64()).await;
+    assert!(!old_root.exists());
+    assert!(cover_ids(&base).await.is_empty());
+    assert_eq!(fake.listings.lock().unwrap()[1]["userId"], "other");
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_library_yields_and_skips_album_collected_after_page_arrived() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = library_server(temp.path()).await;
+    *fake.pages.lock().unwrap() = vec![(
+        0,
+        page(
+            vec![
+                library_album("33333333333333333333333333333333", "delayed"),
+                library_album(PICKER_ALBUM, "v1"),
+            ],
+            2,
+        ),
+    )];
+    let (base, task) = kiosk(temp.path(), false).await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    let _socket = pin_desk(&base).await;
+    wait_for_cover(&base, "").await;
+    fake.release.notify_one();
+    library_state(&base, |s| s["lastSync"].is_u64()).await;
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 2);
+    assert_eq!(cover_ids(&base).await.len(), 2);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_library_interrupted_batch_resumes_and_completed_listing_survives_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = library_server(temp.path()).await;
+    let mut items: Vec<_> = (1..=16)
+        .map(|i| library_album(&format!("{i:032x}"), "tiny"))
+        .collect();
+    items.push(library_album(PICKER_ALBUM, "delayed"));
+    items.push(library_album("33333333333333333333333333333333", ""));
+    *fake.pages.lock().unwrap() = vec![(0, page(items, 18))];
+    let (base, task) = kiosk(temp.path(), false).await;
+    timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+    assert_eq!(cover_ids(&base).await.len(), 16);
+    let state = library_state(&base, |s| s["state"] == "syncing").await;
+    library_action(
+        &base,
+        &state["artMode"]["generation"],
+        json!({"action":"sync"}),
+    )
+    .await;
+    task.abort();
+    let _ = task.await;
+    fake.pages.lock().unwrap()[0].1["Items"][16]["ImageTags"]["Primary"] = json!("tiny");
+    let (base, task) = kiosk(temp.path(), false).await;
+    let done = library_state(&base, |s| s["state"] == "partial" && s["lastSync"].is_u64()).await;
+    assert_eq!(done["artLibrary"]["failed"], 1);
+    assert_eq!(done["artLibrary"]["count"], 17);
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 18);
+    assert_eq!(fake.listings.lock().unwrap().len(), 2);
+    task.abort();
+    let _ = task.await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let reopened = library_state(&base, |_| true).await;
+    assert_eq!(reopened["artLibrary"], done["artLibrary"]);
+    assert_eq!(fake.listings.lock().unwrap().len(), 2);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn art_library_failed_refresh_keeps_cover_image_401_revokes_and_clear_cancels_pin() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = library_server(temp.path()).await;
+    let prefs = json!({"automatic":true,"intervalSeconds":180,"maxAgeDays":90});
+    std::fs::write(temp.path().join("art-mode.json"), prefs.to_string()).unwrap();
+    *fake.pages.lock().unwrap() = vec![(0, page(vec![library_album(PICKER_ALBUM, "tiny")], 1))];
+    let (base, task) = kiosk(temp.path(), false).await;
+    let state = library_state(&base, |s| s["lastSync"].is_u64()).await;
+    let generation = &state["artMode"]["generation"];
+    let ids = cover_ids(&base).await;
+    fake.fail_first.store(true, Ordering::Relaxed);
+    fake.pages.lock().unwrap()[0].1["Items"][0]["ImageTags"]["Primary"] = json!("new");
+    library_action(&base, generation, json!({"action":"sync"})).await;
+    library_state(&base, |s| s["state"] == "partial" && s["failed"] == 1).await;
+    assert_eq!(cover_ids(&base).await, ids);
+    let offers = search(&base, generation, "delayed").await;
+    let (response, ()) = tokio::join!(
+        pin_art(&base, generation, offers[0]["id"].as_str().unwrap()),
+        async {
+            timeout(ART_WAIT, fake.delayed.notified()).await.unwrap();
+            library_action(&base, generation, json!({"action":"clear"})).await;
+            fake.release.notify_one();
+        }
+    );
+    assert_eq!(response.status(), 403);
+    assert!(cover_ids(&base).await.is_empty());
+    let state = library_state(&base, |s| s["automatic"] == false).await;
+    assert_eq!(state["artMode"]["intervalSeconds"], 180);
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("art-mode.json")).unwrap(),
+        prefs.to_string()
+    );
+    fake.pages.lock().unwrap()[0].1["Items"][0]["ImageTags"]["Primary"] = json!("unauthorized");
+    library_action(
+        &base,
+        &state["artMode"]["generation"],
+        json!({"action":"sync"}),
+    )
+    .await;
+    snapshot(&mut websocket(&base).await, ART_WAIT, |s| {
+        s["artMode"]["available"] == false
+    })
+    .await;
+    assert_eq!(art_get(&base, "").await.status(), 403);
     task.abort();
     upstream.abort();
 }

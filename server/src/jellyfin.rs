@@ -34,6 +34,24 @@ async fn art_bytes(mut response: reqwest::Response) -> Option<Vec<u8>> {
     (!bytes.is_empty()).then_some(bytes)
 }
 
+pub struct AlbumPage {
+    pub albums: Vec<Artwork>,
+    pub total: usize,
+}
+
+async fn items_response(response: reqwest::Response) -> Result<Value, ArtworkError> {
+    match response.status() {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            return Err(ArtworkError::Unauthenticated);
+        }
+        StatusCode::OK => {}
+        _ => return Err(ArtworkError::Unavailable),
+    }
+    let data = art_bytes(response).await.ok_or(ArtworkError::Unavailable)?;
+    let result: Value = serde_json::from_slice(&data).map_err(|_| ArtworkError::Unavailable)?;
+    Ok(result)
+}
+
 pub struct Album {
     pub artwork: Artwork,
     pub title: String,
@@ -202,19 +220,63 @@ impl Connection {
             .send()
             .await
             .map_err(|_| ArtworkError::Unavailable)?;
-        match response.status() {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                return Err(ArtworkError::Unauthenticated);
-            }
-            StatusCode::OK => {}
-            _ => return Err(ArtworkError::Unavailable),
-        }
-        let data = art_bytes(response).await.ok_or(ArtworkError::Unavailable)?;
-        let result: Value = serde_json::from_slice(&data).map_err(|_| ArtworkError::Unavailable)?;
+        let result = items_response(response).await?;
         let items = result["Items"]
             .as_array()
             .ok_or(ArtworkError::Unavailable)?;
         Ok(items.iter().filter_map(Album::parse).take(40).collect())
+    }
+
+    pub async fn album_page(
+        &self,
+        client: &Client,
+        start: usize,
+    ) -> Result<AlbumPage, ArtworkError> {
+        const LIMIT: usize = 100;
+        // Include albums without a Primary image: membership does not depend on art.
+        let response = self
+            .request(client, reqwest::Method::GET, "Items")
+            .query(&[
+                ("userId", self.user_id.as_str()),
+                ("includeItemTypes", "MusicAlbum"),
+                ("recursive", "true"),
+                ("sortBy", "SortName"),
+                ("sortOrder", "Ascending"),
+                ("enableUserData", "false"),
+                ("enableImages", "true"),
+                ("enableImageTypes", "Primary"),
+                ("enableTotalRecordCount", "true"),
+                ("limit", &LIMIT.to_string()),
+                ("startIndex", &start.to_string()),
+            ])
+            .send()
+            .await
+            .map_err(|_| ArtworkError::Unavailable)?;
+        let result = items_response(response).await?;
+        let parse = || {
+            let items = result["Items"].as_array()?;
+            let total = usize::try_from(result["TotalRecordCount"].as_u64()?).ok()?;
+            if items.len() > LIMIT
+                || start.checked_add(items.len())? > total
+                || (items.is_empty() && start < total)
+            {
+                return None;
+            }
+            let albums = items
+                .iter()
+                .map(|item| {
+                    if item["Type"] != "MusicAlbum" {
+                        return None;
+                    }
+                    let id = playback::id(&item["Id"])?;
+                    let tag = text(&item["ImageTags"]["Primary"]);
+                    let tag = (!tag.is_empty() && tag.len() <= 128).then(|| tag.to_owned());
+                    Some(vec![(id, tag)])
+                })
+                .collect::<Option<_>>()?;
+            Some(AlbumPage { albums, total })
+        };
+        parse().ok_or(ArtworkError::Unavailable)
     }
 
     pub async fn artwork(

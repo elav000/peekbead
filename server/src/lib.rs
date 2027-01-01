@@ -1,4 +1,5 @@
 mod art_cache;
+mod art_library;
 mod art_mode;
 mod brightness;
 mod glance;
@@ -175,6 +176,7 @@ impl Model {
         value["titleScroll"] = self.appearance["titleScroll"].clone();
         value["playbackLayout"] = self.appearance["layout"].clone();
         value["artMode"] = self.art_mode.snapshot();
+        value["artLibrary"] = self.art_mode.library_snapshot();
         value["brightness"] = self
             .brightness
             .as_ref()
@@ -216,6 +218,7 @@ type App = Arc<Display>;
 struct Display {
     model: Mutex<Model>,
     archive: Mutex<art_mode::Archive>,
+    foreground: watch::Sender<usize>,
     directory: PathBuf,
     client: reqwest::Client,
     updated: watch::Sender<u64>,
@@ -237,6 +240,7 @@ impl Display {
         Ok(Arc::new(Self {
             model: Mutex::new(model),
             archive: Mutex::new(archive),
+            foreground: watch::channel(0).0,
             directory,
             client,
             updated: watch::channel(0).0,
@@ -382,6 +386,7 @@ async fn commands(
                 | "jellyfin-updates"
                 | "services"
                 | "art-mode"
+                | "art-library"
                 | "brightness"
                 | "art-search"
                 | "art-pin"
@@ -420,6 +425,7 @@ async fn run_command(app: &App, command: &str, payload: &Value) -> ApiResult {
     match command {
         "playback" => return jellyfin_screen::playback(app, payload).await,
         "weather-search" => return glance::search(&app.client, payload).await,
+        "art-library" => art_library::change(app.clone(), payload.clone()).await?,
         "art-mode" => art_mode::change(app.clone(), payload.clone()).await?,
         "brightness" => {
             brightness::change(app, payload.clone()).await?;
@@ -543,6 +549,7 @@ pub async fn serve(
     tasks.spawn(jellyfin_screen::poll(app.clone(), demo));
     tasks.spawn(jellyfin_screen::poll_album(app.clone()));
     tasks.spawn(art_mode::collect(app.clone()));
+    tasks.spawn(art_library::run(app.clone()));
     tasks.spawn(glance::poll(app.clone()));
     if !demo {
         tasks.spawn(services::poll(app.clone()));

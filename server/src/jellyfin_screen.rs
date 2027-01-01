@@ -451,13 +451,15 @@ pub async fn poll(app: App, demo: bool) {
                 result = connection.sessions(&app.client) => result,
                 _ = changed.changed() => { refresh_after_command = false; continue; },
             };
-            let access = {
+            let denied = matches!(result.0, "unauthenticated" | "forbidden");
+            let lifecycle = changed.clone();
+            let apply = move |app: &App| {
                 let mut model = app.model();
-                if changed.has_changed().unwrap_or(true)
+                if lifecycle.has_changed().unwrap_or(true)
                     || !model.jellyfin.same_connection(&connection)
                     || model.art_mode.generation() != generation
                 {
-                    continue;
+                    return None;
                 }
                 model.jellyfin.status = result.0;
                 let access = model.art_mode.authorize(result.0);
@@ -465,7 +467,23 @@ pub async fn poll(app: App, demo: bool) {
                     model.jellyfin.devices.update(&result.1);
                     model.observe_art();
                 }
-                access
+                Some(access)
+            };
+            // Only denial rotates the archive generation. Serialize that transition
+            // with commits, without making normal polling wait for storage.
+            let applied = if denied {
+                let app = app.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _archive = app.archive.lock().expect("archive lock");
+                    apply(&app)
+                })
+                .await
+                .expect("authorization worker")
+            } else {
+                apply(&app)
+            };
+            let Some(access) = applied else {
+                continue;
             };
             if let Some(access) = access {
                 art_mode::persist_access(app.clone(), access).await;

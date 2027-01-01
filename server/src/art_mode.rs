@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::{
     ApiError, ApiResult, App,
     art_cache::{ArtCache, LibraryCover, MAX_BYTES},
+    art_library::Library,
     jellyfin::{ArtworkError, Connection},
     playback::{Artwork, Play, cover_key},
     settings,
@@ -48,6 +49,7 @@ pub struct Access {
 }
 
 struct Observation {
+    collection: u64,
     generation: String,
     connection: Arc<Connection>,
     play: Option<Play>,
@@ -56,6 +58,8 @@ struct Observation {
 }
 
 pub struct ArtMode {
+    pub library: Library,
+    collection: u64,
     prefs: ArtPreferences,
     access: Access,
     observations: u64,
@@ -74,6 +78,8 @@ impl ArtMode {
         let (access, archive) = Archive::open(directory, connection, demo, prefs.max_age_days);
         (
             Self {
+                library: Library::open(&archive, connection.is_some()),
+                collection: 0,
                 prefs,
                 access,
                 observations: 0,
@@ -88,7 +94,10 @@ impl ArtMode {
     // while a download is pending; only discard the oldest observation on sustained overload.
     pub fn observe(&mut self, connection: Arc<Connection>, play: Option<Play>) {
         const MAX_PENDING: usize = 32;
-        if !self.access.available || self.queue.back().is_some_and(|last| last.play == play) {
+        if !self.access.available
+            || !self.library.collect_playing()
+            || self.queue.back().is_some_and(|last| last.play == play)
+        {
             return;
         }
         if self.queue.len() == MAX_PENDING {
@@ -96,6 +105,7 @@ impl ArtMode {
         }
         self.observations += 1;
         self.queue.push_back(Observation {
+            collection: self.collection,
             sequence: self.observations,
             generation: self.access.generation.clone(),
             connection,
@@ -115,7 +125,16 @@ impl ArtMode {
         &self.access.generation
     }
 
-    fn permits(&self, generation: &str) -> bool {
+    pub fn library_snapshot(&self) -> Value {
+        self.library.snapshot(self.access.available)
+    }
+
+    pub fn reset_collection(&mut self) {
+        self.queue.clear();
+        self.collection += 1;
+    }
+
+    pub fn permits(&self, generation: &str) -> bool {
         self.access.available && self.generation() == generation
     }
 
@@ -141,11 +160,12 @@ impl ArtMode {
         self.offers.clear();
         self.access.generation = Uuid::new_v4().simple().to_string();
         self.access.available = false;
+        self.library.deny();
         self.access.clone()
     }
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -170,8 +190,8 @@ struct PendingCover {
 // All archive operations run on blocking workers. Lock the archive before briefly checking
 // the model, never the other way around: replacement must serialize with in-flight writes.
 pub struct Archive {
-    root: PathBuf,
-    cache: Option<ArtCache>,
+    pub root: PathBuf,
+    pub cache: Option<ArtCache>,
     last: Option<LastPlay>,
 }
 
@@ -214,6 +234,40 @@ impl Archive {
             archive.cache = ArtCache::open(archive.root.clone(), now(), days).ok();
         }
         (access, archive)
+    }
+
+    pub fn clear(&mut self, app: &App) -> Result<(), ApiError> {
+        // Invalidate every outstanding pin and collection before deleting files,
+        // even if a storage error prevents a complete clear.
+        let access = {
+            let mut model = app.model();
+            let mode = &mut model.art_mode;
+            mode.access.generation = Uuid::new_v4().simple().to_string();
+            mode.offers.clear();
+            mode.access.clone()
+        };
+        settings::save(&self.root.join("access.json"), access)?;
+        self.cache.as_mut().ok_or_else(cache_unavailable)?.clear()?;
+        self.last = None;
+        let last = self.root.join("last-play.json");
+        if last.try_exists()? {
+            fs::remove_file(last)?;
+        }
+        Ok(())
+    }
+
+    fn save_access(&self, access: &Access) {
+        let path = self.root.join("access.json");
+        if settings::save(&path, access).is_err() && !access.available {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    pub fn publish_stats(&self, app: &App) {
+        let stats = self.cache.as_ref().map(ArtCache::stats).unwrap_or_default();
+        if app.model().art_mode.library.set_stats(stats) {
+            app.publish();
+        }
     }
 
     fn prune(&mut self, days: u32) {
@@ -310,10 +364,7 @@ pub async fn persist_access(app: App, access: Access) {
     let _ = spawn_blocking(move || {
         let archive = app.archive.lock().expect("archive lock");
         if app.model().art_mode.access == access {
-            let path = archive.root.join("access.json");
-            if settings::save(&path, &access).is_err() && !access.available {
-                let _ = fs::remove_file(path);
-            }
+            archive.save_access(&access);
         }
     })
     .await;
@@ -327,6 +378,7 @@ pub async fn change(app: App, payload: Value) -> Result<(), ApiError> {
         let mut archive = app.archive.lock().expect("archive lock");
         settings::save(&app.directory.join("art-mode.json"), prefs)?;
         archive.prune(prefs.max_age_days);
+        archive.publish_stats(&app);
         app.model().art_mode.prefs = prefs;
         Ok(())
     })
@@ -339,13 +391,22 @@ async fn with_archive<T: Send + 'static>(
     generation: &str,
     work: impl FnOnce(&mut Archive, u32, u64) -> T + Send + 'static,
 ) -> Option<T> {
+    guarded_archive(app, generation, |_| true, work).await
+}
+
+pub async fn guarded_archive<T: Send + 'static>(
+    app: &App,
+    generation: &str,
+    current: impl Fn(&ArtMode) -> bool + Send + 'static,
+    work: impl FnOnce(&mut Archive, u32, u64) -> T + Send + 'static,
+) -> Option<T> {
     let worker = app.clone();
     let expected = generation.to_owned();
     let result = spawn_blocking(move || {
         let mut archive = worker.archive.lock().expect("archive lock");
         let (days, observations) = {
             let model = worker.model();
-            if !model.art_mode.permits(&expected) {
+            if !model.art_mode.permits(&expected) || !current(&model.art_mode) {
                 return None;
             }
             (
@@ -353,7 +414,9 @@ async fn with_archive<T: Send + 'static>(
                 model.art_mode.observations,
             )
         };
-        Some(work(&mut archive, days, observations))
+        let result = work(&mut archive, days, observations);
+        archive.publish_stats(&worker);
+        Some(result)
     })
     .await
     .ok()??;
@@ -426,7 +489,7 @@ fn cache_unavailable() -> ApiError {
     )
 }
 
-fn denied() -> ApiError {
+pub fn denied() -> ApiError {
     ApiError(
         StatusCode::FORBIDDEN,
         "Art Mode is not available for this connection.",
@@ -434,17 +497,24 @@ fn denied() -> ApiError {
 }
 
 pub async fn reject_credentials(app: &App, generation: &str) {
-    let access = {
-        let mut model = app.model();
-        if model.art_mode.generation() != generation {
-            return;
-        }
-        // Unlike serial session polls, a concurrent 401 can invalidate an
-        // in-flight reauthorization even when access is already denied.
-        model.art_mode.deny()
-    };
-    persist_access(app.clone(), access).await;
-    app.publish();
+    let app = app.clone();
+    let generation = generation.to_owned();
+    let _ = spawn_blocking(move || {
+        // Rotate generations under the same lock as index publication and clear.
+        let archive = app.archive.lock().expect("archive lock");
+        let access = {
+            let mut model = app.model();
+            if model.art_mode.generation() != generation {
+                return;
+            }
+            // A concurrent 401 can invalidate an in-flight reauthorization even
+            // when access is already denied.
+            model.art_mode.deny()
+        };
+        archive.save_access(&access);
+        app.publish();
+    })
+    .await;
 }
 
 pub async fn check_response<T>(
@@ -517,7 +587,7 @@ struct Pin<'a> {
 }
 
 // Do the expensive decode before taking the archive lock and rechecking generation.
-async fn prepare_cover(artwork: &Artwork, bytes: Vec<u8>) -> Option<LibraryCover> {
+pub async fn prepare_cover(artwork: &Artwork, bytes: Vec<u8>) -> Option<LibraryCover> {
     let artwork = artwork.clone();
     spawn_blocking(move || {
         let (album, revision) = cover_key(&artwork);
@@ -525,6 +595,38 @@ async fn prepare_cover(artwork: &Artwork, bytes: Vec<u8>) -> Option<LibraryCover
     })
     .await
     .ok()?
+}
+
+// Count rather than serialize foreground operations: a delayed collector must
+// never queue an interactive pin behind the waiting library worker.
+struct Foreground<'a>(&'a App);
+
+impl<'a> Foreground<'a> {
+    fn start(app: &'a App) -> Self {
+        app.foreground.send_modify(|count| *count += 1);
+        Self(app)
+    }
+}
+
+impl Drop for Foreground<'_> {
+    fn drop(&mut self) {
+        self.0.foreground.send_modify(|count| *count -= 1);
+    }
+}
+
+pub async fn cancelled(app: &App, generation: &str, current: impl Fn(&ArtMode) -> bool) {
+    let mut updates = app.updated.subscribe();
+    loop {
+        {
+            let model = app.model();
+            if !model.art_mode.permits(generation) || !current(&model.art_mode) {
+                return;
+            }
+        }
+        if updates.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 pub async fn pin(app: &App, payload: &Value) -> ApiResult {
@@ -548,6 +650,7 @@ pub async fn pin(app: &App, payload: &Value) -> ApiResult {
         };
         (connection, artwork.clone())
     };
+    let _foreground = Foreground::start(app);
     let selected = now();
     let lookup = artwork.clone();
     let (cached, version) = with_archive(app, generation, move |archive, _, observations| {
@@ -564,7 +667,10 @@ pub async fn pin(app: &App, payload: &Value) -> ApiResult {
     if let Some(id) = cached {
         return Ok(json!({"id":id}));
     }
-    let result = connection.artwork(&app.client, &artwork).await;
+    let result = tokio::select! {
+        _ = cancelled(app, generation, |_| true) => return Err(denied()),
+        result = connection.artwork(&app.client, &artwork) => result,
+    };
     let (bytes, _) = check_response(app, generation, result).await?;
     let image = prepare_cover(&artwork, bytes).await;
     let id = with_archive(app, generation, move |archive, _, observations| {
@@ -594,14 +700,17 @@ pub async fn pin(app: &App, payload: &Value) -> ApiResult {
 }
 
 async fn save_play(app: &App, observation: Observation) -> bool {
+    let _foreground = Foreground::start(app);
     let Observation {
+        collection,
         generation,
         connection,
         play,
         observed,
         sequence,
     } = observation;
-    let pending = with_archive(app, &generation, move |archive, days, _| {
+    let current = move |mode: &ArtMode| mode.collection == collection;
+    let pending = guarded_archive(app, &generation, current, move |archive, days, _| {
         archive.pending(play, observed, sequence, days)
     })
     .await;
@@ -611,12 +720,15 @@ async fn save_play(app: &App, observation: Observation) -> bool {
     let Some(pending) = pending else {
         return true;
     };
-    let result = connection.artwork(&app.client, &pending.artwork).await;
+    let result = tokio::select! {
+        _ = cancelled(app, &generation, current) => return false,
+        result = connection.artwork(&app.client, &pending.artwork) => result,
+    };
     let Ok((bytes, _)) = check_response(app, &generation, result).await else {
         return false;
     };
     let image = prepare_cover(&pending.artwork, bytes).await;
-    with_archive(app, &generation, move |archive, days, _| {
+    guarded_archive(app, &generation, current, move |archive, days, _| {
         let (album, revision) = cover_key(&pending.artwork);
         archive.cache.as_mut().is_some_and(|cache| {
             // A superseded observation is handled, not a failed fetch to retry.
@@ -643,7 +755,11 @@ pub async fn collect(app: App) {
         updates.borrow_and_update();
         let next = app.model().art_mode.queue.pop_front();
         if let Some(observation) = next {
-            let key = (observation.generation.clone(), observation.play.clone());
+            let key = (
+                observation.generation.clone(),
+                observation.collection,
+                observation.play.clone(),
+            );
             if saved.as_ref() != Some(&key) {
                 saved = save_play(&app, observation).await.then_some(key);
             }
@@ -658,6 +774,7 @@ pub async fn collect(app: App) {
                     let mut archive = app.archive.lock().expect("archive lock");
                     let days = app.model().art_mode.prefs.max_age_days;
                     archive.prune(days);
+                    archive.publish_stats(&app);
                 }).await;
             }
         }
