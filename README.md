@@ -1,8 +1,10 @@
 # PeekBead
 
-A touchscreen dashboard for Raspberry Pi 4. Follow Jellyfin playback with album art, progress, and player controls, or use the Services screen to check HTTP endpoints on your network. Open PeekBead as a native Slint app or in Chromium.
+Turn a Raspberry Pi 4 touchscreen into a Jellyfin remote and a digital album frame. Follow playback and control your player, or switch to **Art Mode** for a fullscreen slideshow of your album covers. Listening to a CD? Search Jellyfin with the touch keyboard and pin its cover without starting playback.
 
-[Install on Pi](#install-on-a-raspberry-pi-4) · [Update over SSH](#refresh-peekbead-over-ssh) · [Connect Jellyfin](#connect-jellyfin) · [Try on macOS](#try-it-on-macos)
+PeekBead runs as a native Slint app or in Chromium. Saved covers work offline, and the Services screen lets you check HTTP endpoints on your network.
+
+[Install on Pi](#install-on-a-raspberry-pi-4) · [Connect Jellyfin](#connect-jellyfin) · [Art Mode](#art-mode) · [Display brightness](#display-brightness) · [Update over SSH](#refresh-peekbead-over-ssh) · [Try on macOS](#try-it-on-macos)
 
 ![PeekBead playing a sample track at the original Touch Display’s 800 × 480 resolution.](docs/now-playing.png)
 
