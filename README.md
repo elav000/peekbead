@@ -1,12 +1,12 @@
 # PeekBead
 
-Turn a Raspberry Pi 4 touchscreen into a Jellyfin remote and a digital album frame. Follow playback and control your player, or switch to **Art Mode** for a fullscreen slideshow of your album covers. Listening to a CD? Search Jellyfin with the touch keyboard and pin its cover without starting playback.
+Turn a Raspberry Pi 4 touchscreen into a Jellyfin remote and a digital album frame. Follow playback and control your player, or switch to **Art Mode** for a fullscreen slideshow of your album covers. Search Jellyfin with the touch keyboard and pin its cover without starting playback.
 
 PeekBead runs as a native Slint app or in Chromium. Saved covers work offline, and the Services screen lets you check HTTP endpoints on your network.
 
 [Install on Pi](#install-on-a-raspberry-pi-4) · [Connect Jellyfin](#connect-jellyfin) · [Art Mode](#art-mode) · [Display brightness](#display-brightness) · [Update over SSH](#refresh-peekbead-over-ssh) · [Try on macOS](#try-it-on-macos)
 
-![PeekBead playing a sample track at the original Touch Display’s 800 × 480 resolution.](docs/now-playing.png)
+![PeekBead’s Now Playing screen showing A Quiet Orbit, album artwork, playback controls and track progress.](docs/now-playing.png)
 
 ## Install on a Raspberry Pi 4
 
@@ -81,6 +81,8 @@ Quick Connect saves the access token in `~/.config/peekbead/connection.json` by 
 
 Open **Modules → Art Mode** in either display to show album covers. Art Mode and library sync never start, pause or change playback.
 
+![Art Mode showing the same sunset cover centered over a blurred backdrop, with no controls or text.](docs/art-mode.png)
+
 - **Slideshow** shuffles saved covers, showing each once per cycle. A single cover stays still. The whole cover fits over a dark, blurred background; changes fade over two seconds.
 - **Pin current album** holds the selected player's cover, even when paused. **Choose an album** lets you scroll through saved covers offline or **Search Jellyfin** by album title with the touch keyboard or a physical keyboard. Submit to search the connected account; only selecting a result saves its artwork.
 - Tap, click or press **Escape** to return to the previous screen. Manual slideshows and pins ignore playback changes and don't reopen on restart. Each display runs independently.
@@ -145,6 +147,6 @@ The Rust service lives in [server/](server/), the Slint app in [native/](native/
 
 </details>
 
-The themes and codec badge draw on [Spotifast](https://github.com/crmne/spotifast), [FastFrame](https://github.com/crmne/fastframe), and [Tumlo](https://github.com/elav000/tumlo). The screenshot uses fictional playback and generated cover art.
+The themes and codec badge draw on [Spotifast](https://github.com/crmne/spotifast), [FastFrame](https://github.com/crmne/fastframe), and [Tumlo](https://github.com/elav000/tumlo). The screenshots show the native app at 800 × 480 with fictional playback and generated cover art.
 
 [MIT License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
