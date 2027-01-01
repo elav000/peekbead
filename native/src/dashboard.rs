@@ -258,9 +258,9 @@ pub fn clock(window: &NowPlaying) {
 pub fn command(action: &str, a: &str, b: &str, c: &str) -> Option<Command> {
     let (endpoint, payload) = match action {
         "selection" => ("selection", json!({"action": a, "id": b, "name": c})),
-        "library-configure" => (
+        "library-switch" => (
             "art-library",
-            json!({"action":"configure", "generation":a, "automatic":b == "true", "collectPlaying":c == "true"}),
+            json!({"action":"setSwitch", "generation":a, "name":b, "enabled":c == "true"}),
         ),
         "art-library" if matches!(b, "sync" | "clear") => {
             ("art-library", json!({"action":b, "generation":a}))
@@ -317,10 +317,10 @@ pub fn command_finished(window: &NowPlaying, command: Command, result: Result<Va
     let dashboard = window.global::<Dashboard>();
     dashboard.set_sending(false);
     if command.endpoint == "art-library"
-        && command.payload["action"] == "configure"
-        && result.is_ok()
+        && command.payload["action"] == "setSwitch"
+        && let Ok(response) = &result
     {
-        crate::touch_settings::configured(window, &command);
+        crate::touch_settings::configured(window, &command, response);
     }
     if command.endpoint == "brightness" && result.is_err() {
         let settings = window.global::<TouchSettings>();

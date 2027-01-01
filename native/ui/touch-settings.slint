@@ -11,10 +11,7 @@ export global TouchSettings {
     in property <string> generation;
     in property <bool> automatic;
     in property <bool> collect-playing;
-    in property <bool> observed-automatic;
-    in property <bool> observed-playing;
-    in property <bool> awaiting-switches;
-    in property <int> switch-serial;
+    in property <int> switch-revision;
     in property <string> storage;
     in property <string> progress;
     in property <string> last-sync;
@@ -32,8 +29,8 @@ export global TouchSettings {
 export component LibrarySettings inherits VerticalLayout {
     in property <bool> enabled;
     callback send(string, string, string, string);
-    function configure(automatic: bool, playing: bool) {
-        root.send("library-configure", TouchSettings.generation, automatic ? "true" : "false", playing ? "true" : "false");
+    function set-switch(name: string, enabled: bool) {
+        root.send("library-switch", TouchSettings.generation, name, enabled ? "true" : "false");
     }
     spacing: 8px;
     if TouchSettings.generation == "": Note { text: "Connect to Jellyfin to manage saved covers."; }
@@ -47,12 +44,12 @@ export component LibrarySettings inherits VerticalLayout {
             Action {
                 label: "Automatic sync: " + (TouchSettings.automatic ? "On" : "Off");
                 selected: TouchSettings.automatic; enabled: root.enabled;
-                activated => { root.configure(!TouchSettings.automatic, TouchSettings.collect-playing); }
+                activated => { root.set-switch("automatic", !TouchSettings.automatic); }
             }
             Action {
                 label: "Now Playing: " + (TouchSettings.collect-playing ? "On" : "Off");
                 selected: TouchSettings.collect-playing; enabled: root.enabled;
-                activated => { root.configure(TouchSettings.automatic, !TouchSettings.collect-playing); }
+                activated => { root.set-switch("collectPlaying", !TouchSettings.collect-playing); }
             }
             HorizontalLayout {
                 spacing: 8px;

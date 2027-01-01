@@ -818,43 +818,61 @@ mod art_mode_native {
             *log.borrow_mut() = dashboard::command(&action, &a, &b, &c);
             weak.unwrap().global::<Dashboard>().set_sending(true);
         });
-        let sync = |generation: &str, automatic: bool, playing: bool| {
+        let sync = |generation: &str, revision: i32, automatic: bool, playing: bool| {
             let mut snapshot = snapshot("paused", generation);
-            snapshot.art_library = serde_json::from_value(json!({"automatic":automatic,"collectPlaying":playing,
+            snapshot.art_library = serde_json::from_value(json!({"switchRevision":revision,"automatic":automatic,"collectPlaying":playing,
                 "count":0,"bytes":0,"limitBytes":2000000000,"lastSync":null,"state":"idle","processed":0,"total":0,"failed":0})).unwrap();
             dashboard::sync(&app, &snapshot);
         };
-        let submit = |label| {
+        let submit = |label, revision: i32, playing: bool| {
             press(&app, label);
             let command = queued.borrow_mut().take().unwrap();
             let payload = command.payload.clone();
-            dashboard::command_finished(&app, command, Ok(json!({"ok":true})));
+            dashboard::command_finished(
+                &app,
+                command,
+                Ok(
+                    json!({"ok":true,"switchRevision":revision,"automatic":false,"collectPlaying":playing}),
+                ),
+            );
             payload
         };
-        sync("alpha", true, true);
+        sync("alpha", 0, true, true);
         app.show().unwrap();
         dashboard.invoke_navigate("library".into());
-        submit("Automatic sync: On");
-        assert_eq!(
-            submit("Now Playing: On"),
-            json!({"action":"configure","generation":"alpha","automatic":false,"collectPlaying":false})
-        );
-        sync("alpha", false, true);
-        assert!(!settings.get_collect_playing());
-        sync("alpha", false, false);
-        sync("alpha", true, true);
-        assert!(settings.get_collect_playing());
-        submit("Now Playing: On");
-        sync("alpha", false, false);
+        submit("Automatic sync: On", 1, true);
+        sync("alpha", 0, true, true);
         mock_elapsed_time(Duration::from_secs(5));
         assert!(!settings.get_automatic());
-        submit("Automatic sync: Off");
+        assert_eq!(
+            submit("Now Playing: On", 2, false),
+            json!({"action":"setSwitch","generation":"alpha","name":"collectPlaying","enabled":false})
+        );
+        sync("alpha", 1, false, true);
         mock_elapsed_time(Duration::from_secs(5));
+        assert!(!settings.get_collect_playing());
+        assert!(!settings.get_automatic());
+        sync("alpha", 3, true, true);
+        assert!(settings.get_collect_playing());
         assert!(settings.get_automatic());
         press(&app, "Automatic sync: On");
-        sync("other", true, true);
+        sync("alpha", 5, true, false);
+        let delayed = queued.borrow_mut().take().unwrap();
+        dashboard::command_finished(
+            &app,
+            delayed,
+            Ok(json!({"ok":true,"switchRevision":4,"automatic":false,"collectPlaying":true})),
+        );
+        assert!(settings.get_automatic());
+        assert!(!settings.get_collect_playing());
+        press(&app, "Automatic sync: On");
+        sync("other", 0, true, true);
         let stale = queued.borrow_mut().take().unwrap();
-        dashboard::command_finished(&app, stale, Ok(json!({"ok":true})));
+        dashboard::command_finished(
+            &app,
+            stale,
+            Ok(json!({"ok":true,"switchRevision":4,"automatic":false,"collectPlaying":true})),
+        );
         assert!(settings.get_automatic());
         press(&app, "Now Playing: On");
         let failed = queued.borrow_mut().take().unwrap();
@@ -898,7 +916,7 @@ mod art_mode_native {
         press(&app, "Automatic sync: On");
         assert_eq!(
             commands.borrow_mut().pop().unwrap().payload,
-            json!({"action":"configure","generation":"alpha","automatic":false,"collectPlaying":true})
+            json!({"action":"setSwitch","generation":"alpha","name":"automatic","enabled":false})
         );
         press(&app, "Sync now");
         assert_eq!(

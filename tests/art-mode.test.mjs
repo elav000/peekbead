@@ -309,7 +309,7 @@ test('cancel or switch accounts mid-search and mid-pin discards results and cann
 });
 
 const levels = { normal: 40, artEnabled: false, art: 50, nightEnabled: false, night: 15, start: '22:00', end: '07:00' };
-const library = { automatic: true, collectPlaying: true, count: 12, bytes: 32000000, limitBytes: 2000000000,
+const library = { automatic: true, collectPlaying: true, switchRevision: 0, count: 12, bytes: 32000000, limitBytes: 2000000000,
   lastSync: 1750000000, state: 'partial', processed: 14, total: 20, failed: 2 };
 
 async function settingsFixture(send) {
@@ -335,7 +335,7 @@ test('Artwork Library: independent switches, progress and generation-bound clear
   await find('#library-auto').onclick();
   await find('#library-sync').onclick();
   assert.deepEqual(requests, [
-    ['art-library', { action: 'configure', generation: 'alpha', automatic: false, collectPlaying: true }],
+    ['art-library', { action: 'setSwitch', generation: 'alpha', name: 'automatic', enabled: false }],
     ['art-library', { action: 'sync', generation: 'alpha' }],
   ]);
   find('#library-clear').onclick();
@@ -354,28 +354,39 @@ test('Artwork Library: independent switches, progress and generation-bound clear
 test('Artwork Library keeps both saved switches across delayed and coalesced snapshots', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const sent = [];
-  const { find, sync } = await settingsFixture(async (_, payload) => { sent.push(payload); return true; });
+  const { find, sync } = await settingsFixture(async (_, payload) => {
+    sent.push(payload);
+    return { ok: true, switchRevision: sent.length, automatic: false, collectPlaying: sent.length === 1 };
+  });
   const automatic = find('#library-auto');
   const playing = find('#library-playing');
   await automatic.onclick();
-  assert.equal(playing.disabled, false);
-  await playing.onclick(); // Neither response has reached the socket yet.
-  assert.deepEqual(sent[1], { action: 'configure', generation: 'alpha', automatic: false, collectPlaying: false });
-  sync({ artLibrary: { ...library, automatic: false } }); // Just the first write.
-  assert.equal(playing.ariaPressed, 'false');
-  sync({ artLibrary: { ...library, automatic: false, collectPlaying: false } });
-  sync(); // A different display can change both again after acknowledgement.
-  assert.equal(playing.ariaPressed, 'true');
-  await playing.onclick();
-  sync({ artLibrary: { ...library, automatic: false, collectPlaying: false } }); // Coalesced external edit.
+  sync(); // An older snapshot with both on, not an acknowledgement.
   t.mock.timers.tick(5000);
   assert.equal(automatic.ariaPressed, 'false');
-  assert.equal(automatic.disabled, false);
-  await automatic.onclick();
-  t.mock.timers.tick(5000); // No snapshot: keep the successful HTTP result.
-  assert.equal(automatic.ariaPressed, 'true');
-  sync({ artMode: { available: true, generation: 'other' } });
+  assert.equal(playing.disabled, false);
+  await playing.onclick();
+  assert.deepEqual(sent[1], { action: 'setSwitch', generation: 'alpha', name: 'collectPlaying', enabled: false });
+  sync({ artLibrary: { ...library, switchRevision: 1, automatic: false } }); // Just the first write.
+  t.mock.timers.tick(5000);
+  assert.equal(playing.ariaPressed, 'false');
+  assert.equal(automatic.ariaPressed, 'false');
+  sync({ artLibrary: { ...library, switchRevision: 3 } }); // A coalesced external edit supersedes both.
   assert.equal(playing.ariaPressed, 'true');
+  assert.equal(automatic.ariaPressed, 'true');
+  sync({ artMode: { available: true, generation: 'other' }, artLibrary: { ...library, collectPlaying: false } });
+  assert.equal(playing.ariaPressed, 'false');
+});
+
+test('a newer library snapshot wins over a delayed HTTP response', async () => {
+  const response = Promise.withResolvers();
+  const { find, sync } = await settingsFixture(() => response.promise);
+  const waiting = find('#library-auto').onclick();
+  sync({ artLibrary: { ...library, switchRevision: 2, collectPlaying: false } });
+  response.resolve({ ok: true, switchRevision: 1, automatic: false, collectPlaying: true });
+  await waiting;
+  assert.equal(find('#library-auto').ariaPressed, 'true');
+  assert.equal(find('#library-playing').ariaPressed, 'false');
 });
 
 test('Artwork Library ignores failed and old-generation switch responses', async () => {
@@ -387,11 +398,11 @@ test('Artwork Library ignores failed and old-generation switch responses', async
   });
   const waiting = find('#library-auto').onclick();
   sync({ artMode: { available: true, generation: 'other' } });
-  response.resolve(true);
+  response.resolve({ ok: true, switchRevision: 1, automatic: false, collectPlaying: true });
   await waiting;
   assert.equal(find('#library-auto').ariaPressed, 'true');
   await find('#library-playing').onclick();
-  assert.deepEqual(sent[1], { action: 'configure', generation: 'other', automatic: true, collectPlaying: false });
+  assert.deepEqual(sent[1], { action: 'setSwitch', generation: 'other', name: 'collectPlaying', enabled: false });
   assert.equal(find('#library-playing').ariaPressed, 'true');
 });
 

@@ -10,9 +10,18 @@ use crate::{
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Library {
+struct Switches {
     automatic: bool,
     collect_playing: bool,
+    #[serde(default)]
+    switch_revision: i32,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Library {
+    #[serde(flatten)]
+    switches: Switches,
     count: u64,
     bytes: u64,
     limit_bytes: u64,
@@ -56,39 +65,21 @@ impl Brightness {
     }
 }
 
-fn accept_switches(ui: &TouchSettings<'_>) {
-    ui.set_awaiting_switches(false);
-    ui.set_automatic(ui.get_observed_automatic());
-    ui.set_collect_playing(ui.get_observed_playing());
+// Socket and HTTP can deliver the same generation's commits in either order.
+fn accept_switches(ui: &TouchSettings<'_>, switches: &Switches) {
+    if switches.switch_revision >= ui.get_switch_revision() {
+        ui.set_switch_revision(switches.switch_revision);
+        ui.set_automatic(switches.automatic);
+        ui.set_collect_playing(switches.collect_playing);
+    }
 }
 
-pub fn configured(window: &NowPlaying, command: &Command) {
+pub fn configured(window: &NowPlaying, command: &Command, response: &serde_json::Value) {
     let ui = window.global::<TouchSettings>();
-    let payload = &command.payload;
-    if payload["generation"] != ui.get_generation().as_str() {
-        return;
-    }
-    let automatic = payload["automatic"] == true;
-    let playing = payload["collectPlaying"] == true;
-    let acknowledged =
-        (automatic, playing) == (ui.get_observed_automatic(), ui.get_observed_playing());
-    // The next tap replaces both switches, even when HTTP completes before the socket update.
-    ui.set_observed_automatic(automatic);
-    ui.set_observed_playing(playing);
-    accept_switches(&ui);
-    if !acknowledged {
-        ui.set_awaiting_switches(true);
-        let serial = ui.get_switch_serial().wrapping_add(1);
-        ui.set_switch_serial(serial);
-        let weak = window.as_weak();
-        // A concurrent write can coalesce away the matching snapshot. Follow the latest pair then.
-        slint::Timer::single_shot(std::time::Duration::from_secs(4), move || {
-            let Some(window) = weak.upgrade() else { return };
-            let ui = window.global::<TouchSettings>();
-            if ui.get_awaiting_switches() && ui.get_switch_serial() == serial {
-                accept_switches(&ui);
-            }
-        });
+    if command.payload["generation"] == ui.get_generation().as_str()
+        && let Ok(switches) = serde_json::from_value(response.clone())
+    {
+        accept_switches(&ui, &switches);
     }
 }
 
@@ -102,18 +93,11 @@ pub fn sync(window: &NowPlaying, snapshot: &Snapshot) {
     };
     if ui.get_generation() != generation {
         ui.set_confirming(false);
-        ui.set_awaiting_switches(false);
+        ui.set_switch_revision(0);
         ui.set_generation(generation.into());
     }
     let library = &snapshot.art_library;
-    ui.set_observed_automatic(library.automatic);
-    ui.set_observed_playing(library.collect_playing);
-    if !ui.get_awaiting_switches()
-        || (ui.get_automatic(), ui.get_collect_playing())
-            == (library.automatic, library.collect_playing)
-    {
-        accept_switches(&ui);
-    }
+    accept_switches(&ui, &library.switches);
     ui.set_storage(
         format!(
             "{} covers · {:.2} MB / {} GB",

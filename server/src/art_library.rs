@@ -11,7 +11,7 @@ use tokio::task::{spawn_blocking, yield_now};
 use uuid::Uuid;
 
 use crate::{
-    ApiError, App,
+    ApiResult, App,
     art_cache::{ArtCache, IMPORT_BATCH_SIZE, LibraryCover, MAX_BYTES},
     art_mode::{self, Archive, ArtMode, denied, now},
     jellyfin::{ArtworkError, Connection},
@@ -48,6 +48,8 @@ struct Progress {
 struct Settings {
     automatic: bool,
     collect_playing: bool,
+    #[serde(default)]
+    switch_revision: i32,
     last_sync: Option<u64>,
     #[serde(flatten)]
     progress: Progress,
@@ -68,6 +70,7 @@ impl Library {
             .unwrap_or(Settings {
                 automatic: true,
                 collect_playing: true,
+                switch_revision: 0,
                 last_sync: None,
                 progress: Progress::default(),
             });
@@ -143,6 +146,13 @@ impl Library {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Switch {
+    Automatic,
+    CollectPlaying,
+}
+
+#[derive(Deserialize)]
 #[serde(
     tag = "action",
     rename_all = "camelCase",
@@ -156,6 +166,11 @@ enum Command {
     Clear {
         generation: String,
     },
+    SetSwitch {
+        generation: String,
+        name: Switch,
+        enabled: bool,
+    },
     Configure {
         generation: String,
         automatic: bool,
@@ -163,45 +178,56 @@ enum Command {
     },
 }
 
-pub async fn change(app: App, payload: Value) -> Result<(), ApiError> {
+pub async fn change(app: App, payload: Value) -> ApiResult {
     let command: Command = serde_json::from_value(payload)
-        .map_err(|_| "Expected a library action, generation and both switches for configure.")?;
+        .map_err(|_| "Expected a valid library action, generation and switch settings.")?;
     spawn_blocking(move || {
         let mut archive = app.archive.lock().expect("archive lock");
         let generation = match &command {
             Command::Sync { generation }
             | Command::Clear { generation }
+            | Command::SetSwitch { generation, .. }
             | Command::Configure { generation, .. } => generation,
         };
-        let mut next = {
+        let clear = matches!(command, Command::Clear { .. });
+        let single = matches!(command, Command::SetSwitch { .. });
+        let (mut next, cancel) = {
             let mut model = app.model();
             if !model.art_mode.permits(generation) {
                 return Err(denied());
             }
             let library = &mut model.art_mode.library;
-            if matches!(command, Command::Sync { .. }) {
-                library.request();
-                return Ok(());
+            // Merge each touch with the current pair under the same archive lock as the save.
+            let mut next = library.settings;
+            match command {
+                Command::Sync { .. } => {
+                    library.request();
+                    return Ok(json!({"ok": true}));
+                }
+                Command::SetSwitch { name, enabled, .. } => match name {
+                    Switch::Automatic => next.automatic = enabled,
+                    Switch::CollectPlaying => next.collect_playing = enabled,
+                },
+                Command::Configure {
+                    automatic,
+                    collect_playing,
+                    ..
+                } => {
+                    next.automatic = automatic;
+                    next.collect_playing = collect_playing;
+                }
+                Command::Clear { .. } => {
+                    next.automatic = false;
+                    next.collect_playing = false;
+                    next.last_sync = None;
+                }
             }
-            library.settings
+            (
+                next,
+                clear || (library.settings.automatic && !next.automatic),
+            )
         };
-        let clear = matches!(command, Command::Clear { .. });
-        let cancel = if let Command::Configure {
-            automatic,
-            collect_playing,
-            ..
-        } = command
-        {
-            let cancel = next.automatic && !automatic;
-            next.automatic = automatic;
-            next.collect_playing = collect_playing;
-            cancel
-        } else {
-            next.automatic = false;
-            next.collect_playing = false;
-            next.last_sync = None;
-            true
-        };
+        next.switch_revision = next.switch_revision.saturating_add(1);
         if clear || (cancel && next.progress.state == State::Syncing) {
             next.progress = Progress::default();
         }
@@ -231,7 +257,15 @@ pub async fn change(app: App, payload: Value) -> Result<(), ApiError> {
             app.publish();
             result?;
         }
-        Ok(())
+        if single {
+            return Ok(json!({
+                "ok": true,
+                "automatic": next.automatic,
+                "collectPlaying": next.collect_playing,
+                "switchRevision": next.switch_revision,
+            }));
+        }
+        Ok(json!({"ok":true}))
     })
     .await
     .expect("library preferences worker")

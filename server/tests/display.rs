@@ -2172,6 +2172,70 @@ async fn art_library_mismatched_page_offset_cannot_remove_a_member() {
 }
 
 #[tokio::test]
+async fn art_library_set_switch_merges_under_lock_and_returns_the_committed_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = library_server(temp.path()).await;
+    *fake.pages.lock().unwrap() = vec![(0, page(vec![], 0))];
+    let (base, task) = kiosk(temp.path(), false).await;
+    let state = library_state(&base, |_| true).await;
+    let generation = &state["artMode"]["generation"];
+    let set = |name: &str| {
+        command(
+            &base,
+            "art-library",
+            json!({"action":"setSwitch","generation":generation,"name":name,"enabled":false}),
+        )
+    };
+    let (a, b) = tokio::join!(set("automatic"), set("collectPlaying"));
+    assert_eq!(a.status(), 200);
+    assert_eq!(b.status(), 200);
+    let mut replies = [
+        a.json::<Value>().await.unwrap(),
+        b.json::<Value>().await.unwrap(),
+    ];
+    replies.sort_by_key(|s| s["switchRevision"].as_u64().unwrap());
+    assert_eq!(replies[0]["switchRevision"], 1);
+    assert_ne!(replies[0]["automatic"], replies[0]["collectPlaying"]);
+    assert_eq!(
+        replies[1],
+        json!({"ok":true,"switchRevision":2,"automatic":false,"collectPlaying":false})
+    );
+    let state = library_state(&base, |_| true).await;
+    assert_eq!(state["artLibrary"]["switchRevision"], 2);
+    assert_eq!(state["artLibrary"]["automatic"], false);
+    assert_eq!(state["artLibrary"]["collectPlaying"], false);
+    assert_eq!(set("unknown").await.status(), 400);
+    assert_eq!(
+        command(
+            &base,
+            "art-library",
+            json!({"action":"setSwitch","generation":"stale","name":"automatic","enabled":true})
+        )
+        .await
+        .status(),
+        403
+    );
+    library_action(
+        &base,
+        generation,
+        json!({"action":"configure","automatic":false,"collectPlaying":true}),
+    )
+    .await;
+    let state = library_state(&base, |_| true).await;
+    assert_eq!(state["artLibrary"]["switchRevision"], 3);
+    assert_eq!(state["artLibrary"]["collectPlaying"], true);
+    task.abort();
+    let _ = task.await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let restored = library_state(&base, |_| true).await;
+    assert_eq!(restored["artLibrary"]["switchRevision"], 3);
+    assert_eq!(restored["artLibrary"]["automatic"], false);
+    assert_eq!(restored["artLibrary"]["collectPlaying"], true);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn art_library_clear_cancels_import_and_collection_and_persists_switches() {
     let temp = tempfile::tempdir().unwrap();
     let (fake, _, upstream) = library_server(temp.path()).await;

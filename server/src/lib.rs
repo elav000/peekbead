@@ -425,7 +425,11 @@ async fn run_command(app: &App, command: &str, payload: &Value) -> ApiResult {
     match command {
         "playback" => return jellyfin_screen::playback(app, payload).await,
         "weather-search" => return glance::search(&app.client, payload).await,
-        "art-library" => art_library::change(app.clone(), payload.clone()).await?,
+        "art-library" => {
+            let result = art_library::change(app.clone(), payload.clone()).await?;
+            app.publish();
+            return Ok(result);
+        }
         "art-mode" => art_mode::change(app.clone(), payload.clone()).await?,
         "brightness" => {
             brightness::change(app, payload.clone()).await?;
