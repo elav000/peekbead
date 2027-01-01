@@ -116,6 +116,7 @@ async function send(endpoint, payload) {
   $("#panel-error").hidden = true;
   try {
     const result = await requestCommand(endpoint, payload);
+    if (endpoint === "art-library") return result; // Shared switches outlive the open panel.
     return dialog.open && version === panelVersion ? result : false;
   } catch (error) {
     if (!dialog.open || version !== panelVersion) return false;

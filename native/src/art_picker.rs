@@ -805,6 +805,65 @@ mod art_mode_native {
     }
 
     #[test]
+    fn library_switches_survive_delayed_and_coalesced_snapshots() {
+        let app = touchscreen();
+        let (tx, _) = watch::channel(None);
+        let _state = crate::DisplayState::new(&app, tx);
+        let dashboard = app.global::<Dashboard>();
+        let settings = app.global::<crate::TouchSettings>();
+        let queued = Rc::new(RefCell::new(None));
+        let log = queued.clone();
+        let weak = app.as_weak();
+        dashboard.on_send(move |action, a, b, c| {
+            *log.borrow_mut() = dashboard::command(&action, &a, &b, &c);
+            weak.unwrap().global::<Dashboard>().set_sending(true);
+        });
+        let sync = |generation: &str, automatic: bool, playing: bool| {
+            let mut snapshot = snapshot("paused", generation);
+            snapshot.art_library = serde_json::from_value(json!({"automatic":automatic,"collectPlaying":playing,
+                "count":0,"bytes":0,"limitBytes":2000000000,"lastSync":null,"state":"idle","processed":0,"total":0,"failed":0})).unwrap();
+            dashboard::sync(&app, &snapshot);
+        };
+        let submit = |label| {
+            press(&app, label);
+            let command = queued.borrow_mut().take().unwrap();
+            let payload = command.payload.clone();
+            dashboard::command_finished(&app, command, Ok(json!({"ok":true})));
+            payload
+        };
+        sync("alpha", true, true);
+        app.show().unwrap();
+        dashboard.invoke_navigate("library".into());
+        submit("Automatic sync: On");
+        assert_eq!(
+            submit("Now Playing: On"),
+            json!({"action":"configure","generation":"alpha","automatic":false,"collectPlaying":false})
+        );
+        sync("alpha", false, true);
+        assert!(!settings.get_collect_playing());
+        sync("alpha", false, false);
+        sync("alpha", true, true);
+        assert!(settings.get_collect_playing());
+        submit("Now Playing: On");
+        sync("alpha", false, false);
+        mock_elapsed_time(Duration::from_secs(5));
+        assert!(!settings.get_automatic());
+        submit("Automatic sync: Off");
+        mock_elapsed_time(Duration::from_secs(5));
+        assert!(settings.get_automatic());
+        press(&app, "Automatic sync: On");
+        sync("other", true, true);
+        let stale = queued.borrow_mut().take().unwrap();
+        dashboard::command_finished(&app, stale, Ok(json!({"ok":true})));
+        assert!(settings.get_automatic());
+        press(&app, "Now Playing: On");
+        let failed = queued.borrow_mut().take().unwrap();
+        assert_eq!(failed.payload["generation"], "other");
+        dashboard::command_finished(&app, failed, Err("Save failed".into()));
+        assert!(settings.get_collect_playing());
+    }
+
+    #[test]
     fn library_display_settings_touch_and_snapshot_drafts_at_800_by_480() {
         let app = touchscreen();
         let (tx, _) = watch::channel(None);

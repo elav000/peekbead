@@ -351,6 +351,50 @@ test('Artwork Library: independent switches, progress and generation-bound clear
   assert.equal(find('#library-controls').hidden, true);
 });
 
+test('Artwork Library keeps both saved switches across delayed and coalesced snapshots', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent = [];
+  const { find, sync } = await settingsFixture(async (_, payload) => { sent.push(payload); return true; });
+  const automatic = find('#library-auto');
+  const playing = find('#library-playing');
+  await automatic.onclick();
+  assert.equal(playing.disabled, false);
+  await playing.onclick(); // Neither response has reached the socket yet.
+  assert.deepEqual(sent[1], { action: 'configure', generation: 'alpha', automatic: false, collectPlaying: false });
+  sync({ artLibrary: { ...library, automatic: false } }); // Just the first write.
+  assert.equal(playing.ariaPressed, 'false');
+  sync({ artLibrary: { ...library, automatic: false, collectPlaying: false } });
+  sync(); // A different display can change both again after acknowledgement.
+  assert.equal(playing.ariaPressed, 'true');
+  await playing.onclick();
+  sync({ artLibrary: { ...library, automatic: false, collectPlaying: false } }); // Coalesced external edit.
+  t.mock.timers.tick(5000);
+  assert.equal(automatic.ariaPressed, 'false');
+  assert.equal(automatic.disabled, false);
+  await automatic.onclick();
+  t.mock.timers.tick(5000); // No snapshot: keep the successful HTTP result.
+  assert.equal(automatic.ariaPressed, 'true');
+  sync({ artMode: { available: true, generation: 'other' } });
+  assert.equal(playing.ariaPressed, 'true');
+});
+
+test('Artwork Library ignores failed and old-generation switch responses', async () => {
+  const response = Promise.withResolvers();
+  const sent = [];
+  const { find, sync } = await settingsFixture(async (_, payload) => {
+    sent.push(payload);
+    return sent.length === 1 ? response.promise : false;
+  });
+  const waiting = find('#library-auto').onclick();
+  sync({ artMode: { available: true, generation: 'other' } });
+  response.resolve(true);
+  await waiting;
+  assert.equal(find('#library-auto').ariaPressed, 'true');
+  await find('#library-playing').onclick();
+  assert.deepEqual(sent[1], { action: 'configure', generation: 'other', automatic: true, collectPlaying: false });
+  assert.equal(find('#library-playing').ariaPressed, 'true');
+});
+
 test('Display: unsupported hidden, normal works alone, edits survive in-flight snapshots and round-trip', async () => {
   const sent = [];
   const first = Promise.withResolvers();

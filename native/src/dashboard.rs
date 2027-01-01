@@ -316,6 +316,12 @@ pub fn command_finished(window: &NowPlaying, command: Command, result: Result<Va
 
     let dashboard = window.global::<Dashboard>();
     dashboard.set_sending(false);
+    if command.endpoint == "art-library"
+        && command.payload["action"] == "configure"
+        && result.is_ok()
+    {
+        crate::touch_settings::configured(window, &command);
+    }
     if command.endpoint == "brightness" && result.is_err() {
         let settings = window.global::<TouchSettings>();
         if !settings.get_dirty() {

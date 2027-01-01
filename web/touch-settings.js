@@ -7,6 +7,8 @@ const states = { idle: "Idle", syncing: "Syncing", partial: "Partial sync", full
 export function touchSettings(send, find = $) {
   let library;
   let generation;
+  let switches;
+  let switchTimeout;
   let busy = false;
   let saved;
   let draft;
@@ -32,10 +34,20 @@ export function touchSettings(send, find = $) {
     find("#library-storage").textContent = `${count} covers · ${(bytes / 1e6).toFixed(2)} MB / ${limitBytes / 1e9} GB`;
     find("#library-progress").textContent = `${states[state]} · ${processed} / ${total} albums · ${failed} skipped or failed`;
     find("#library-last").textContent = `Last completed sync: ${lastSync === null ? "Never" : new Date(lastSync * 1000).toLocaleString()}`;
-    toggle("#library-auto", "Automatic sync", library.automatic);
-    toggle("#library-playing", "Now Playing", library.collectPlaying);
+    toggle("#library-auto", "Automatic sync", switches.automatic);
+    toggle("#library-playing", "Now Playing", switches.collectPlaying);
     find("#library-sync").disabled = busy || state === "syncing";
     for (const id of ["auto", "playing", "clear", "confirm"]) find(`#library-${id}`).disabled = busy;
+  }
+
+  function matchesLibrary(values) {
+    return values.automatic === library.automatic && values.collectPlaying === library.collectPlaying;
+  }
+
+  function acceptSwitches() {
+    clearTimeout(switchTimeout);
+    switchTimeout = null;
+    switches = library;
   }
 
   async function changeLibrary(action, changes) {
@@ -43,13 +55,28 @@ export function touchSettings(send, find = $) {
     busy = true;
     confirmClear(false);
     renderLibrary();
-    await send("art-library", { action, generation, ...changes });
+    const scope = generation;
+    const ok = await send("art-library", { action, generation, ...changes });
+    if (ok && changes && scope === generation) {
+      // Both switches are replaced by each POST. Use the saved pair for the next tap,
+      // even if the socket is still delivering an earlier configuration.
+      const acknowledged = matchesLibrary(changes);
+      library = { ...library, ...changes };
+      acceptSwitches();
+      if (!acknowledged) {
+        // A concurrent write can coalesce away our acknowledgement.
+        switchTimeout = setTimeout(() => {
+          acceptSwitches();
+          renderLibrary();
+        }, 4000);
+      }
+    }
     busy = false;
     renderLibrary();
   }
 
-  find("#library-auto").onclick = () => changeLibrary("configure", { automatic: !library.automatic, collectPlaying: library.collectPlaying });
-  find("#library-playing").onclick = () => changeLibrary("configure", { automatic: library.automatic, collectPlaying: !library.collectPlaying });
+  find("#library-auto").onclick = () => changeLibrary("configure", { automatic: !switches.automatic, collectPlaying: switches.collectPlaying });
+  find("#library-playing").onclick = () => changeLibrary("configure", { automatic: switches.automatic, collectPlaying: !switches.collectPlaying });
   find("#library-sync").onclick = () => changeLibrary("sync");
   find("#library-clear").onclick = () => confirmClear(true);
   find("#library-cancel").onclick = () => confirmClear(false);
@@ -124,6 +151,7 @@ export function touchSettings(send, find = $) {
       library = snapshot?.artLibrary;
       const scope = library && snapshot.artMode?.available ? snapshot.artMode.generation : null;
       if (generation !== scope) confirmClear(false);
+      if (generation !== scope || !switchTimeout || matchesLibrary(switches)) acceptSwitches();
       generation = scope;
       renderLibrary();
       saved = snapshot?.brightness;
