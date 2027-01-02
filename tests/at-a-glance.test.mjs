@@ -9,7 +9,7 @@ const ok = () => new Response(null, { status: 204 });
 const error = status => Response.json({ error: `Service error ${status}` }, { status });
 function fixture(ids = [], source = 'local', intervalSeconds = 180) {
   const d = {
-    ids, time: 0, views: [], art: [], requests: [], closed: [],
+    ids, time: 0, wallOffset: 0, views: [], art: [], requests: [], closed: [],
     snapshot: {
       status: 'ready', selected: 'room', devices: [{ id: 'room', state: 'paused' }],
       artMode: { idleMode: 'glance', automatic: false, available: false, generation: 'album', intervalSeconds, maxAgeDays: 90 },
@@ -27,7 +27,7 @@ function fixture(ids = [], source = 'local', intervalSeconds = 180) {
     tick(ms) { this.time += ms; return this.frame.tick(); },
   };
   d.frame = createArtMode({
-    now: () => d.time, random: () => 0,
+    now: () => d.time, accessNow: () => d.time + d.wallOffset, random: () => 0,
     renderGlance: view => d.views.push(view), render: view => d.art.push(view),
     async fetch(url, { signal, cache }) {
       d.requests.push({ url, signal, cache });
@@ -265,12 +265,17 @@ test('dashboard uses partial details, not stale player readings, and formats zer
   }
 });
 
-test('dashboard settings keep drafts across polls, send only writable fields and reject old library replies', async () => {
+function settingsFields() {
   const fields = new Map();
   function find(id) {
     if (!fields.has(id)) fields.set(id, { replaceChildren(...children) { this.children = children; }, append(child) { this.children.push(child); } });
     return fields.get(id);
   }
+  return find;
+}
+
+test('dashboard settings keep drafts across polls, send only writable fields and reject old library replies', async () => {
+  const find = settingsFields();
   const sent = [], requests = [];
   const response = Promise.withResolvers();
   const d = fixture();
@@ -341,7 +346,7 @@ test('a successful single-photo renewal extends access, but a reply after expiry
   assert.equal(d.id, undefined);
 });
 
-test('after one denied preload a new generation does not inherit old private images or stale errors', async () => {
+test('a different Jellyfin library loads immediately after denial without old frames or errors', async () => {
   const d = fixture(['a', 'b'], 'jellyfin');
   await d.frame.enterGlance();
   d.respond = () => error(403);
@@ -350,7 +355,7 @@ test('after one denied preload a new generation does not inherit old private ima
   assert.match(d.frame.issue(), /403/);
   d.respond = null;
   d.ids = ['replacement'];
-  await d.change({ generation: 'new' });
+  await d.change({ generation: 'new', libraryId: 'other' });
   assert.equal(d.id, 'replacement');
   assert.equal(d.frame.issue(), '');
 });
@@ -391,4 +396,124 @@ test('a socket interruption during preload does not blacklist a valid file on re
   d.sync();
   await d.tick(180000);
   assert.equal(d.id, 'b');
+});
+
+for (const operation of ['image', 'renewal']) {
+  test(`wall clock rollback during a pending ${operation} cannot extend the five-minute access timer`, async t => {
+    const d = fixture(['a'], 'jellyfin', 3600);
+    if (operation === 'renewal') {
+      await d.frame.enterGlance();
+      t.mock.timers.tick(240000);
+    }
+    const started = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    d.respond = url => {
+      if (!url.includes('/a?')) return;
+      started.resolve();
+      return reply.promise;
+    };
+    const pending = operation === 'renewal' ? d.tick(240000) : d.frame.enterGlance();
+    await started.promise;
+    d.wallOffset -= 3600000;
+    d.time += 10000;
+    t.mock.timers.tick(10000);
+    reply.resolve(operation === 'renewal' ? ok() : new Response('a'));
+    await pending;
+    t.mock.timers.tick(289999);
+    assert.equal(d.id, 'a');
+    t.mock.timers.tick(1);
+    assert.equal(d.id, undefined);
+    assert.equal(d.visible, true);
+  });
+}
+
+test('wall time still expires a Jellyfin slide if the monotonic clock pauses during sleep', async () => {
+  const d = fixture(['a'], 'jellyfin', 3600);
+  await d.frame.enterGlance();
+  d.wallOffset += 300000;
+  await d.tick(0);
+  assert.equal(d.id, undefined);
+});
+
+test('repeated missing Jellyfin primaries and revocation snapshots retry only once per interval', async () => {
+  const d = fixture(['missing'], 'jellyfin');
+  d.respond = url => url.includes('/missing?') && error(404);
+  await d.frame.enterGlance();
+  for (const generation of ['revoked-1', 'revoked-2']) {
+    const count = d.requests.length;
+    await d.change({ generation });
+    assert.equal(d.visible, true);
+    assert.equal(d.id, undefined);
+    d.sync({}, true, false);
+    await d.sync();
+    await d.tick(179999);
+    assert.equal(d.requests.length, count);
+    await d.tick(1);
+    assert.equal(d.requests.length, count + 2);
+    assert.equal(d.requests.at(-1).url, `/api/photos/missing?generation=${generation}`);
+  }
+});
+
+test('revocation before a preload 404 clears the current image and defers the next listing', async () => {
+  const d = fixture(['a', 'b'], 'jellyfin');
+  const started = Promise.withResolvers();
+  const denied = Promise.withResolvers();
+  d.respond = url => {
+    if (!url.includes('/b?')) return;
+    started.resolve();
+    return denied.promise;
+  };
+  const entering = d.frame.enterGlance();
+  await started.promise;
+  assert.equal(d.id, 'a');
+  const signal = d.requests.at(-1).signal;
+  d.ids = ['survivor'];
+  await d.change({ generation: 'revoked' });
+  assert.ok(signal.aborted);
+  denied.resolve(error(404));
+  await entering;
+  assert.equal(d.id, undefined);
+  assert.deepEqual(d.closed, ['a']);
+  await d.tick(179999);
+  assert.equal(d.requests.length, 3);
+  await d.tick(1);
+  assert.equal(d.id, 'survivor');
+});
+
+test('persistent library 401 does not refetch on cover-only generations or discard the draft', async () => {
+  const find = settingsFields();
+  const requests = [];
+  const settings = dashboardSettings({ find, option: (name, id) => ({ name, id }), issue: () => '',
+    fetch: async url => { requests.push(url); return error(401); } });
+  const { snapshot } = fixture([], 'jellyfin');
+  await settings.sync(snapshot);
+  find('#second-hand').checked = true;
+  for (const generation of ['denied-1', 'denied-2']) {
+    await settings.sync({ ...snapshot, artMode: { ...snapshot.artMode, generation } });
+  }
+  assert.deepEqual(requests, ['/api/photos/libraries?generation=photo%20%2B']);
+  assert.match(find('#photo-status').textContent, /401/);
+  assert.equal(find('#second-hand').checked, true);
+  await settings.sync({ ...snapshot, atAGlance: { ...snapshot.atAGlance, generation: 'new', libraryId: '' } });
+  assert.equal(requests.at(-1), '/api/photos/libraries?generation=new');
+});
+
+test('cover-only changes refresh active cover settings but not a draft Jellyfin source', async () => {
+  const find = settingsFields();
+  const requests = [];
+  const settings = dashboardSettings({ find, option: (name, id) => ({ name, id }), issue: () => '',
+    fetch: async url => { requests.push(url); return url.includes('libraries') ? error(401) : Response.json([]); } });
+  const { snapshot } = fixture([], 'covers');
+  const sync = generation => settings.sync({ ...snapshot, artMode: { ...snapshot.artMode, available: true, generation } });
+  await sync('first');
+  await sync('second');
+  find('#slide-source').value = 'jellyfin';
+  await find('#slide-source').onchange();
+  await sync('third');
+  assert.equal(find('#slide-source').value, 'jellyfin');
+  assert.deepEqual(requests, ['/api/art-mode/covers?generation=first', '/api/art-mode/covers?generation=second',
+    '/api/photos/libraries?generation=photo%20%2B']);
+  find('#slide-source').value = 'covers';
+  await find('#slide-source').onchange();
+  assert.equal(requests.at(-1), '/api/art-mode/covers?generation=third');
 });

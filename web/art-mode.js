@@ -94,7 +94,13 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
         state === "playing" || (!session.current && !session.glance && (!canStart || selectedChanged)))) return exit();
     if (session.glance) {
       if (session.mode === "automatic" && online && (!canStart || selectedChanged)) return exit();
-      if (slidesChanged) return startGlance(session.mode);
+      if (slidesChanged) {
+        // A missing primary revokes the generation, possibly before its HTTP
+        // error arrives. Re-listing immediately can revoke every new generation.
+        const revoked = session.source === "jellyfin" && dashboard?.slideshow &&
+          dashboard.source === "jellyfin" && dashboard.libraryId === oldDashboard.libraryId;
+        return startGlance(session.mode, revoked);
+      }
     } else if (changed || !settings?.available) return exit();
     // Hold displayed images across a lost local subscription. Never advance
     // from an unconfirmed scope; the private photo deadline still applies.
@@ -105,7 +111,7 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
       session.controller = new AbortController();
       session.busy = false;
       if (session.current) session.current.checking = false;
-      if (session.glance && !session.current && session.source) return advance(session);
+      if (session.glance && session.shownAt == null && session.source) return advance(session);
     }
   }
 
@@ -128,7 +134,7 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
   }
 
   async function load(run, id, signal) {
-    const authorizedAt = accessNow();
+    const authorizedAt = accessStart();
     let blob;
     try {
       const response = await slideRequest(run, signal, id);
@@ -188,20 +194,25 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
     return error.message;
   }
 
-  function expiresIn(slide) {
-    return slide.authorizedAt + PHOTO_ACCESS_MS - accessNow();
+  // Monotonic time bounds clock rollbacks; wall time also counts device sleep.
+  function accessStart() {
+    return { monotonic: now(), wall: accessNow() };
+  }
+
+  function expiresIn({ monotonic, wall }) {
+    return PHOTO_ACCESS_MS - Math.max(now() - monotonic, accessNow() - wall);
   }
 
   function armExpiry(run) {
     clearTimeout(run.expiry);
-    run.expiry = setTimeout(() => clearGlance(run, "Photo access expired."), expiresIn(run.current));
+    run.expiry = setTimeout(() => clearGlance(run, "Photo access expired."), expiresIn(run.current.authorizedAt));
   }
 
   async function validate(run, slide, signal) {
-    const started = accessNow();
+    const started = accessStart();
     const result = await slideRequest(run, signal, slide.id, true);
     signal.throwIfAborted();
-    if (result.status !== 204 || accessNow() - started >= PHOTO_ACCESS_MS) throw Error("Photo access could not be confirmed.");
+    if (result.status !== 204 || expiresIn(started) <= 0) throw Error("Photo access could not be confirmed.");
     return started;
   }
 
@@ -211,7 +222,7 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
     try {
       const started = await validate(run, slide, signal);
       if (signal.aborted || slide !== run.current) return;
-      if (expiresIn(slide) <= 0) return clearGlance(run, "Photo access expired.");
+      if (expiresIn(slide.authorizedAt) <= 0) return clearGlance(run, "Photo access expired.");
       slide.authorizedAt = started;
       armExpiry(run);
     } catch (error) {
@@ -273,12 +284,12 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
       run.seen.add(slide.id);
       if (run.glance) {
         if (run.source === "jellyfin") {
-          if (expiresIn(slide) <= 0) return clearGlance(run, "Photo access expired.");
+          if (expiresIn(slide.authorizedAt) <= 0) return clearGlance(run, "Photo access expired.");
           armExpiry(run);
         }
         issue = "";
         // Don't fade a previous image past its own authorization deadline.
-        const cut = old && run.source === "jellyfin" && expiresIn(old) <= FADE_MS;
+        const cut = old && run.source === "jellyfin" && expiresIn(old.authorizedAt) <= FADE_MS;
         if (cut) renderGlance({ visible: true, current: null });
         renderGlance({ visible: true, current: slide, source: run.source });
         if (old && !cut) {
@@ -304,7 +315,7 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
     return session;
   }
 
-  function startGlance(mode) {
+  function startGlance(mode, revoked = false) {
     if (session?.glance) release(session);
     else exit();
     let source = dashboard?.slideshow ? dashboard.source : null;
@@ -314,8 +325,12 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
     }
     const run = begin(mode, true, source);
     renderGlance({ visible: true, current: null });
+    if (revoked) {
+      issue = "Photo access changed. Retrying at the next interval.";
+      run.shownAt = now();
+    }
     if (!connected) run.controller.abort();
-    else if (source) return advance(run);
+    else if (source && !revoked) return advance(run);
   }
 
   function start(mode, pinnedId, signal) {
@@ -338,7 +353,7 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
     }
     // This check must not wait behind a manifest, preload, validation or reconnect.
     if (run.source === "jellyfin" && run.current) {
-      const remaining = expiresIn(run.current);
+      const remaining = expiresIn(run.current.authorizedAt);
       if (remaining <= 0) return clearGlance(run, "Photo access expired.");
       if (connected && remaining <= 60000 && !run.current.checking && !(run.current.retryAt > now())) {
         return renew(run, run.current);

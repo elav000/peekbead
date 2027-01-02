@@ -171,13 +171,15 @@ export function dashboardSettings({ send, backPanel, issue, find = $, fetch = gl
       status.textContent = "Waiting for the local display to reconnect.";
       return;
     }
-    if (next.generation === settings?.generation && art.generation === snapshot.artMode.generation) {
+    const coversChanged = art?.generation !== snapshot.artMode.generation || art?.available !== snapshot.artMode.available;
+    art = snapshot.artMode;
+    if (next.generation === settings?.generation) {
       if (next.secondHand !== settings.secondHand) seconds.checked = next.secondHand;
       settings = next;
+      if (coversChanged && source.value === "covers") return refresh();
       return;
     }
     settings = next;
-    art = snapshot.artMode;
     slideshow.checked = settings.slideshow;
     seconds.checked = settings.secondHand;
     source.value = settings.source;
