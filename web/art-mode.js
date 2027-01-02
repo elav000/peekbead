@@ -173,6 +173,54 @@ export function createArtMode({ now = () => performance.now(), random = Math.ran
   return { sync, activity, view, enterManual: (id, signal) => start(id ? "pinned" : "manual", id, signal), exit, tick };
 }
 
+// Match native/src/cover.rs. Require a dominant tone, not just low saturation.
+export function backgroundPalette(rgba) {
+  const count = rgba.length / 4;
+  if (!count) return null;
+  const hist = Array.from({ length: 3 }, () => new Uint32Array(256));
+  for (let i = 0; i < rgba.length; i += 4) {
+    for (let c = 0; c < 3; c++) hist[c][rgba[i + c]]++;
+  }
+  const median = hist.map(bins => {
+    let sum = 0;
+    return bins.findIndex(n => (sum += n) > count / 2);
+  });
+  let flat = 0;
+  let accents = 0;
+  const accent = [0, 0, 0];
+  for (let i = 0; i < rgba.length; i += 4) {
+    const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+    if (Math.abs(r - median[0]) <= 24 && Math.abs(g - median[1]) <= 24 && Math.abs(b - median[2]) <= 24) flat++;
+    const high = Math.max(r, g, b);
+    if (high >= 96 && high - Math.min(r, g, b) >= 64) {
+      accents++;
+      for (let c = 0; c < 3; c++) accent[c] += rgba[i + c];
+    }
+  }
+  if (flat * 5 < count * 4) return null;
+  if (median.every(c => c <= 32)) {
+    const inner = accents * 100 >= count ? accent.map(sum => 38 + Math.floor(sum / accents / 3)) : [64, 66, 72];
+    return [inner, [9, 10, 13]];
+  }
+  if (median.every(c => c >= 224)) return [[130, 124, 116], [44, 42, 41]];
+  return [median.map(c => 36 + Math.floor(c / 5) * 2), median.map(c => 8 + Math.floor(c / 10))];
+}
+
+const palettes = new WeakMap();
+function paletteFor(image) {
+  if (!palettes.has(image)) {
+    const sample = document.createElement('canvas');
+    const scale = 96 / Math.max(image.width, image.height);
+    sample.width = Math.max(1, Math.round(image.width * scale));
+    sample.height = Math.max(1, Math.round(image.height * scale));
+    const ctx = sample.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(image, 0, 0, sample.width, sample.height);
+    palettes.set(image, backgroundPalette(ctx.getImageData(0, 0, sample.width, sample.height).data));
+  }
+  return palettes.get(image);
+}
+
 // Composite the two fits once per slide. Only the upper canvas's opacity
 // changes during the fade; the lower canvas is always fully opaque.
 function paint(canvas, image) {
@@ -184,9 +232,25 @@ function paint(canvas, image) {
     const h = image.height * scale;
     context.drawImage(image, (width - w) / 2, (height - h) / 2, w, h);
   }
-  context.filter = "blur(18px) brightness(35%)";
-  centered(Math.max((width + 100) / image.width, (height + 100) / image.height));
-  context.filter = "none";
+  const palette = paletteFor(image);
+  if (palette) {
+    const [inner, outer] = palette;
+    const size = Math.max(width, height);
+    const glow = context.createRadialGradient(width / 2, height / 2, size * 0.24, width / 2, height / 2, size * 0.60);
+    // Approximate the native smoothstep with a few gradient stops.
+    for (let i = 0; i <= 12; i++) {
+      const t = i / 12;
+      const weight = t * t * (3 - 2 * t);
+      const rgb = inner.map((v, c) => Math.round(v + (outer[c] - v) * weight));
+      glow.addColorStop(t, `rgb(${rgb.join(',')})`);
+    }
+    context.fillStyle = glow;
+    context.fillRect(0, 0, width, height);
+  } else {
+    context.filter = "blur(18px) brightness(35%)";
+    centered(Math.max((width + 100) / image.width, (height + 100) / image.height));
+    context.filter = "none";
+  }
   centered(Math.min(width / image.width, height / image.height));
 }
 

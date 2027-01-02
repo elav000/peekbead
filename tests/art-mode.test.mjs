@@ -1,7 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createArtMode } from '../web/art-mode.js';
+import { backgroundPalette, createArtMode } from '../web/art-mode.js';
 import { createArtPicker } from '../web/art-picker.js';
+
+test('adaptive backgrounds preserve detail and shade solid covers', () => {
+  function sample(rgb) {
+    const pixels = new Uint8ClampedArray(100 * 50 * 4);
+    for (let i = 0; i < pixels.length; i += 4) {
+      pixels.set([...rgb(i / 4), 255], i);
+    }
+    return pixels;
+  }
+  const ramp = sample(i => Array(3).fill(i % 256));
+  assert.equal(backgroundPalette(ramp), null);
+  assert.deepEqual(backgroundPalette(sample(() => [255, 255, 255])), [[130, 124, 116], [44, 42, 41]]);
+  assert.deepEqual(backgroundPalette(sample(() => [0, 0, 240])), [[36, 36, 132], [8, 8, 32]]);
+  const charcoal = [[64, 66, 72], [9, 10, 13]];
+  assert.deepEqual(backgroundPalette(sample(() => [0, 0, 0])), charcoal);
+  const black = i => i < 250 ? [240, 240, 240] : [i % 10, 4, 7];
+  const noisy = sample(i => i === 300 ? [255, 0, 0] : black(i));
+  assert.deepEqual(backgroundPalette(noisy), charcoal);
+  const accented = sample(i => i >= 4800 ? [240, 24, 12] : black(i));
+  assert.deepEqual(backgroundPalette(accented), [[118, 46, 42], [9, 10, 13]]);
+});
 
 function snapshot(state = 'idle', changes = {}) {
   return {

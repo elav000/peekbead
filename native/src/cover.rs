@@ -82,9 +82,9 @@ fn palette(sample: &RgbaImage) -> Option<([u8; 3], [u8; 3])> {
 
 fn background(sample: &RgbaImage) -> RgbaImage {
     if let Some((inner, outer)) = palette(sample) {
-        // Slint crops this square to the viewport. Keep the bright stop near the sleeve edge.
-        return RgbaImage::from_fn(96, 96, |x, y| {
-            let radius = (x as f32 - 47.5).hypot(y as f32 - 47.5) / 96.0;
+        // An exact 8× scale at 800px keeps the software renderer's glow centered.
+        return RgbaImage::from_fn(100, 100, |x, y| {
+            let radius = (x as f32 - 49.5).hypot(y as f32 - 49.5) / 100.0;
             let t = ((radius - 0.24) / 0.36).clamp(0.0, 1.0);
             let t = t * t * (3.0 - 2.0 * t);
             let channel = |i: usize| {
@@ -179,8 +179,9 @@ mod adaptive_background {
             source.write_to(&mut png, image::ImageFormat::Png).unwrap();
             let slide = Slide::decode(png.get_ref()).unwrap();
             assert!(source == slide.cover);
-            assert_ne!(slide.fill.get_pixel(20, 48), slide.fill.get_pixel(0, 0));
-            assert_eq!(slide.fill.get_pixel(0, 0), slide.fill.get_pixel(95, 95));
+            assert_eq!(slide.fill.dimensions(), (100, 100));
+            assert_ne!(slide.fill.get_pixel(19, 50), slide.fill.get_pixel(0, 0));
+            assert_eq!(slide.fill.get_pixel(0, 0), slide.fill.get_pixel(99, 99));
         }
     }
 }

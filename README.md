@@ -83,7 +83,9 @@ Open **Modules → Art Mode** in either display to show album covers. Art Mode a
 
 ![Art Mode showing the same sunset cover centered over a blurred backdrop, with no controls or text.](docs/art-mode.png)
 
-- **Slideshow** shuffles saved covers, showing each once per cycle. A single cover stays still. The whole cover fits over a dark, blurred background; changes fade over two seconds.
+Art Mode keeps the entire cover in view. Detailed artwork fills the margins with a darkened blur. Mostly solid covers get a soft gradient instead, with a hint of accent color on dark sleeves.
+
+- **Slideshow** shuffles saved covers, showing each once per cycle. A single cover stays still. Covers crossfade over two seconds.
 - **Pin current album** holds the selected player's cover, even when paused. **Choose an album** lets you scroll through saved covers offline or **Search Jellyfin** by album title with the touch keyboard or a physical keyboard. Submit to search the connected account; only selecting a result saves its artwork.
 - Tap, click or press **Escape** to return to the previous screen. Manual slideshows and pins ignore playback changes and don't reopen on restart. Each display runs independently.
 
