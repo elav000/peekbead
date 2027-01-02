@@ -108,6 +108,20 @@ fn background(sample: &RgbaImage) -> RgbaImage {
 }
 
 impl Slide {
+    // Dashboard photos arrive already fitted; neither source needs the fullscreen fill.
+    pub fn compact(bytes: &[u8], album: bool) -> Option<Self> {
+        let image = image::load_from_memory(bytes).ok()?;
+        let fitted = if album {
+            image.resize(238, 238, FilterType::Triangle)
+        } else {
+            image
+        };
+        Some(Self {
+            cover: fitted.into_rgba8(),
+            fill: Default::default(),
+        })
+    }
+
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let cover = image::load_from_memory(bytes).ok()?;
         let small = cover.thumbnail(96, 96).into_rgba8();

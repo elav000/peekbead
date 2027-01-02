@@ -12,7 +12,8 @@ export global Art {
     in property <int> offset;
     in property <int> count;
     in-out property <string> query;
-    in property <bool> automatic;
+    in property <string> idle-mode;
+    in-out property <string> idle-choice;
     in property <int> interval: 30;
     in property <int> days: 90;
     callback activity();

@@ -25,7 +25,11 @@ pub fn sync(window: &NowPlaying, snapshot: &Snapshot) {
     crate::touch_settings::sync(window, snapshot);
     if snapshot.art_mode.interval_seconds != 0 {
         let art = window.global::<Art>();
-        art.set_automatic(snapshot.art_mode.automatic);
+        let mode = snapshot.art_mode.destination();
+        if art.get_idle_mode() != mode {
+            art.set_idle_mode(mode.into());
+            art.set_idle_choice(mode.into());
+        }
         art.set_interval(snapshot.art_mode.interval_seconds as i32);
         art.set_days(snapshot.art_mode.max_age_days);
     }
@@ -74,6 +78,9 @@ pub fn sync(window: &NowPlaying, snapshot: &Snapshot) {
     );
     dashboard.set_weather_status(snapshot.glance.status.as_str().into());
 
+    if !snapshot.status.is_empty() {
+        crate::at_a_glance::weather(window, &snapshot.glance);
+    }
     let weather = snapshot.glance.observation.as_ref();
     if let Some(weather) = weather {
         let (icon, condition) = match weather.code {
@@ -205,6 +212,10 @@ pub fn navigate(window: &NowPlaying, panel: &str) {
         dashboard.set_draft_radius(dashboard.get_cover_radius());
         dashboard.set_draft_edge(dashboard.get_cover_edge());
     }
+    if panel == "art-mode" {
+        let art = window.global::<Art>();
+        art.set_idle_choice(art.get_idle_mode());
+    }
     if panel == "glance" && dashboard.get_panel() != "glance" {
         dashboard.set_selected_city(dashboard.get_location());
         dashboard.set_cities(ModelRc::default());
@@ -236,6 +247,10 @@ pub fn save_screen(directory: &Path, screen: &str) -> std::io::Result<()> {
 
 pub fn clock(window: &NowPlaying) {
     let now = chrono::Local::now();
+    let glance = window.global::<crate::GlanceView>();
+    if glance.get_active() {
+        glance.set_seconds(now.num_seconds_from_midnight() as i32);
+    }
     let mode = window.global::<Dashboard>().get_clock_mode();
     let value = now
         .format(if mode == "24-hour" {
@@ -267,7 +282,7 @@ pub fn command(action: &str, a: &str, b: &str, c: &str) -> Option<Command> {
         }
         "art-mode" => (
             "art-mode",
-            json!({"automatic": a == "true", "intervalSeconds": b.parse::<u32>().ok()?, "maxAgeDays": c.parse::<u32>().ok()?}),
+            json!({"idleMode": a, "intervalSeconds": b.parse::<u32>().ok()?, "maxAgeDays": c.parse::<u32>().ok()?}),
         ),
         "layout" => ("playback-layout", json!({"layout": a})),
         "cover" => (
@@ -347,7 +362,9 @@ pub fn command_finished(window: &NowPlaying, command: Command, result: Result<Va
             dashboard.set_cities(Rc::new(VecModel::from(rows)).into());
         }
         Ok(_) => match (command.endpoint, dashboard.get_panel().as_str()) {
-            ("art-mode", "art-mode") => navigate(window, "settings"),
+            ("art-mode", "art-mode") | ("at-a-glance", "dashboard") => window
+                .global::<Dashboard>()
+                .invoke_navigate("settings".into()),
             ("selection", "rename") => navigate(window, "devices"),
             ("cover-style" | "title-scroll" | "clock-weather", "cover" | "scroll" | "glance") => {
                 navigate(window, "settings")

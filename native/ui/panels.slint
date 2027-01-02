@@ -1,4 +1,6 @@
 import { AboutSlint, CheckBox, ComboBox, LineEdit, ScrollView, Slider } from "std-widgets.slint";
+import { Art } from "art-mode.slint";
+import { GlanceSettings } from "at-a-glance.slint";
 import { ArtPicker, ArtSettings } from "art-picker.slint";
 import { TouchSettings, LibrarySettings, DisplaySettings } from "touch-settings.slint";
 import { Colors } from "colors.slint";
@@ -69,7 +71,7 @@ export component Panels inherits Rectangle {
         : key == "albums" ? "art" : key == "art-search" || key == "art-results" ? "albums"
         : key == "devices" || key == "modules" || key == "settings" || key == "about" ? "" : "settings";
     private property <string> title: key == "devices" ? "Playback devices" : key == "modules" ? "Modules"
-        : key == "art" || key == "art-mode" ? "Art Mode" : key == "albums" ? "Choose an album"
+        : key == "dashboard" ? "At a Glance" : key == "art-mode" ? "Idle & Art Mode" : key == "art" ? "Art Mode" : key == "albums" ? "Choose an album"
         : key == "art-search" || key == "art-results" ? "Search Jellyfin"
         : key == "library" ? "Artwork Library" : key == "display" ? "Display"
         : key == "theme" ? "Theme" : key == "layout" ? "Layout" : key == "cover" ? "Album cover"
@@ -141,14 +143,18 @@ export component Panels inherits Rectangle {
                         HorizontalLayout {
                             spacing: 8px;
                             Action { label: "Album cover"; activated => { Dashboard.navigate("cover"); } }
-                            Action { label: "Art Mode"; activated => { Dashboard.navigate("art-mode"); } }
+                            Action { label: "Idle & Art Mode"; activated => { Dashboard.navigate("art-mode"); } }
                         }
                         HorizontalLayout {
                             spacing: 8px;
                             Action { label: "Title scrolling"; activated => { Dashboard.navigate("scroll"); } }
                             Action { label: "Clock & weather"; activated => { Dashboard.navigate("glance"); } }
                         }
-                        Action { label: "Jellyfin"; activated => { Dashboard.navigate("jellyfin"); } }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Action { label: "Jellyfin"; activated => { Dashboard.navigate("jellyfin"); } }
+                            Action { label: "At a Glance"; activated => { Dashboard.navigate("dashboard"); } }
+                        }
                     }
                     if root.key == "modules": VerticalLayout {
                         spacing: 8px;
@@ -163,6 +169,7 @@ export component Panels inherits Rectangle {
                             activated => { Dashboard.screen = "services"; root.close(); }
                         }
                         Action { label: "Art Mode"; activated => { Dashboard.navigate("art"); } }
+                        Action { label: "At a Glance"; activated => { Dashboard.screen = "jellyfin"; Art.request("glance", ""); } }
                         Action { label: "Manage services"; activated => { Dashboard.navigate("service-settings"); } }
                     }
                     if root.key == "library": LibrarySettings {
@@ -171,6 +178,7 @@ export component Panels inherits Rectangle {
                     }
                     if root.key == "display" && TouchSettings.supported: DisplaySettings {}
                     if root.key == "display" && !TouchSettings.supported: Note { text: "Display brightness unavailable."; }
+                    if root.key == "dashboard": GlanceSettings { enabled: Dashboard.online && !Dashboard.sending; }
                     if root.key == "art-mode": ArtSettings {
                         enabled: Dashboard.online && !Dashboard.sending;
                         save(a, b, c) => { Dashboard.send("art-mode", a, b, c); }
@@ -327,6 +335,7 @@ export component Panels inherits Rectangle {
                             text: Dashboard.selected-city.label == "" ? "Choose a city to show weather."
                                 : Dashboard.selected-city.label + (Dashboard.weather-status == "unavailable" && Dashboard.location.label == Dashboard.selected-city.label ? " · Weather unavailable" : "");
                         }
+                        Note { text: "Weather: Open-Meteo · Air quality: CAMS via Open-Meteo"; }
                         for city in Dashboard.cities: Action { label: city.label; activated => { Dashboard.selected-city = city; } }
                         HorizontalLayout {
                             spacing: 8px;

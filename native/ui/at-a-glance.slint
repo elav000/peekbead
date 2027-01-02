@@ -1,0 +1,173 @@
+import { Art } from "art-mode.slint";
+import { Action, Note } from "widgets.slint";
+
+export struct GlanceOptions { source: string, slideshow: bool, second-hand: bool, library-id: string, generation: string }
+export struct PhotoLibrary { id: string, name: string }
+export struct Readings {
+    place: string, temperature: string, high: string, low: string, condition: string,
+    precip: string, wind: string, aqi: string, air-color: color, feels-like: string, stale: bool, aqi-stale: bool,
+}
+
+export global GlanceView {
+    in property <bool> active;
+    in property <bool> compact;
+    in property <bool> covers;
+    in property <image> first;
+    in property <image> second;
+    in property <int> seconds;
+    in property <bool> second-hand;
+    in property <Readings> weather;
+    pure callback dial(int, bool) -> image;
+
+    in-out property <GlanceOptions> draft;
+    in property <string> folder;
+    in-out property <string> status;
+    in property <[PhotoLibrary]> libraries;
+    in-out property <string> library-name;
+    callback refresh(bool);
+    callback save(GlanceOptions);
+}
+
+export component GlanceSettings inherits VerticalLayout {
+    in property <bool> enabled;
+    private property <bool> choosing;
+    private property <bool> has-libraries: GlanceView.libraries.length > 0;
+    changed has-libraries => { if !self.has-libraries { self.choosing = false; } }
+    spacing: 8px;
+    function choose(id: string, name: string) {
+        GlanceView.draft.library-id = id;
+        GlanceView.library-name = name;
+        root.choosing = false;
+        GlanceView.refresh(false);
+    }
+    function source(name: string) {
+        GlanceView.draft.source = name;
+        GlanceView.refresh(true);
+    }
+    if !root.choosing: VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            Action { label: "Slideshow: " + (GlanceView.draft.slideshow ? "On" : "Off"); selected: GlanceView.draft.slideshow;
+                activated => { GlanceView.draft.slideshow = !GlanceView.draft.slideshow; GlanceView.refresh(true); } }
+            Action { label: "Second hand: " + (GlanceView.draft.second-hand ? "On" : "Off"); selected: GlanceView.draft.second-hand;
+                activated => { GlanceView.draft.second-hand = !GlanceView.draft.second-hand; } }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Action { label: "Local photos"; selected: GlanceView.draft.source == "local"; activated => { root.source("local"); } }
+            Action { label: "Album covers"; selected: GlanceView.draft.source == "covers"; activated => { root.source("covers"); } }
+            Action { label: "Jellyfin photos"; selected: GlanceView.draft.source == "jellyfin"; activated => { root.source("jellyfin"); } }
+        }
+        if GlanceView.draft.source == "local": Note { text: "Create " + GlanceView.folder + " on the display host and add JPEG, PNG or WebP files."; }
+        if GlanceView.draft.source == "jellyfin": Action {
+            label: GlanceView.library-name == "" ? "Choose a library" : GlanceView.library-name;
+            enabled: GlanceView.libraries.length > 0;
+            activated => { root.choosing = true; }
+        }
+        if GlanceView.status != "": Note { text: GlanceView.status; }
+        Note { text: "Set the interval in Idle & Art Mode. Set your city and units in Clock & weather."; }
+        Action { label: "Save"; primary: true; enabled: root.enabled && GlanceView.draft.generation != ""; activated => { GlanceView.save(GlanceView.draft); } }
+    }
+    if root.choosing: VerticalLayout {
+        spacing: 8px;
+        Action { label: "Cancel"; activated => { root.choosing = false; } }
+        if GlanceView.draft.library-id != "": Action { label: "Clear selection"; activated => { root.choose("", ""); } }
+        for library in GlanceView.libraries: Action {
+            label: library.name;
+            selected: GlanceView.draft.library-id == library.id;
+            activated => { root.choose(library.id, library.name); }
+        }
+    }
+}
+
+component Value inherits Text {
+    color: white;
+    font-weight: 550;
+    letter-spacing: -0.35px;
+    vertical-alignment: center;
+}
+
+component Reading inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <length> size;
+    in property <color> value-color: #b4bec8;
+    in property <bool> stale;
+    caption := Value { text: root.label; font-size: root.size; x: 0; y: 0; height: root.size * 1.23; }
+    if root.stale: Value { text: "Stale"; font-size: root.size * 0.72; x: 0; y: caption.height; color: #ffbf88; }
+    Value {
+        text: root.value;
+        font-size: root.size * (root.label == "AQI" ? 0.88 : 1);
+        x: caption.width + 4px;
+        y: 0;
+        width: root.width - self.x;
+        horizontal-alignment: right;
+        color: root.value-color;
+        wrap: word-wrap;
+    }
+}
+
+component WeatherBlock inherits Rectangle {
+    in property <float> scale;
+    private property <bool> small: GlanceView.compact;
+    private property <length> size: (small ? 17px : 20px) * scale;
+    private property <Readings> data: GlanceView.weather;
+    width: (small ? 214px : 274px) * scale;
+    height: (small ? 232px : 284px) * scale;
+    if root.data.place == "": Value {
+        text: "Set your city in Settings → Clock & weather.";
+        width: parent.width;
+        wrap: word-wrap;
+        font-size: root.size;
+    }
+    if root.data.place != "": Rectangle {
+        Value {
+            x: 0; y: 0; width: parent.width - (root.data.stale ? 40px * root.scale : 0px);
+            font-size: (root.small ? 19px : 23px) * root.scale;
+            text: root.data.place; overflow: elide; font-weight: 600;
+        }
+        if root.data.stale: Value { y: 4px * root.scale; x: parent.width - self.width; text: "Stale"; font-size: 13px * root.scale; color: #ffbf88; }
+        Value {
+            x: 0; y: parent.height * 0.09; height: parent.height * 0.24;
+            font-size: (root.small ? 52px : 66px) * root.scale;
+            letter-spacing: -2px * root.scale;
+            font-weight: 500; text: root.data.temperature;
+        }
+        Value { y: parent.height * 0.11; x: parent.width - self.width; text: "↑ " + root.data.high; font-size: root.size; }
+        Value { y: parent.height * 0.21; x: parent.width - self.width; text: "↓ " + root.data.low; font-size: root.size; color: #b4bec8; }
+        Value { x: 0; y: parent.height * 0.33; text: root.data.condition; font-size: root.size; color: #cad3dd; font-weight: 400; }
+        Reading { y: parent.height * 0.46; label: "Precip"; value: root.data.precip; size: root.size; }
+        Reading { y: parent.height * 0.585; label: "Wind"; value: root.data.wind; size: root.size; }
+        Reading { y: parent.height * 0.71; label: "AQI"; value: root.data.aqi; size: root.size; stale: root.data.aqi-stale; value-color: root.data.air-color; }
+        Reading { y: parent.height - root.size * 1.23; label: "Feels like"; value: root.data.feels-like; size: root.size; }
+    }
+}
+
+component Picture inherits Rectangle {
+    in property <image> slide;
+    background: #090e15;
+    Image { source: root.slide; image-fit: contain; width: parent.width; height: parent.height; }
+}
+
+export component GlanceFrame inherits Rectangle {
+    background: #090e15;
+    private property <float> scale: min(self.width / 800px, self.height / 480px);
+    Rectangle {
+        width: 800px * root.scale; height: 480px * root.scale;
+        Image {
+            source: GlanceView.dial(GlanceView.seconds, GlanceView.second-hand);
+            x: (GlanceView.compact ? (GlanceView.covers ? 17px : 22px) : 32px) * root.scale;
+            width: (GlanceView.compact ? 232px : 326px) * root.scale; height: self.width;
+        }
+        WeatherBlock { scale: root.scale; x: (GlanceView.compact ? (GlanceView.covers ? 290px : 300px) : 466px) * root.scale; }
+        if GlanceView.compact: Rectangle {
+            width: (GlanceView.covers ? 238px : 218px) * root.scale;
+            height: (GlanceView.covers ? 238px : 324px) * root.scale;
+            x: (GlanceView.covers ? 545px : 560px) * root.scale;
+            Picture { slide: GlanceView.first; }
+            Picture { slide: GlanceView.second; visible: self.slide.width > 0; opacity: Art.upper ? 1 : 0; animate opacity { duration: 2s; easing: linear; } }
+        }
+    }
+    TouchArea { clicked => { Art.dismiss(); } }
+}

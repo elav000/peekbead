@@ -1,4 +1,4 @@
-import { CheckBox, LineEdit, Slider } from "std-widgets.slint";
+import { LineEdit, Slider } from "std-widgets.slint";
 import { Art } from "art-mode.slint";
 import { Action, Label, Note } from "widgets.slint";
 import { Colors } from "colors.slint";
@@ -21,13 +21,19 @@ export component ArtSettings inherits VerticalLayout {
     in property <bool> enabled;
     callback save(string, string, string);
     spacing: 8px;
-    auto := CheckBox { text: "Start after 5 minutes idle or paused"; checked: Art.automatic; min-height: 44px; }
-    Label { text: "Change cover every " + interval.value + " seconds · 5–3600"; }
+    Label { text: "After 5 minutes idle or paused"; }
+    HorizontalLayout {
+        spacing: 8px;
+        Action { label: "Off"; selected: Art.idle-choice == "off"; activated => { Art.idle-choice = "off"; } }
+        Action { label: "Art Mode"; selected: Art.idle-choice == "art"; activated => { Art.idle-choice = "art"; } }
+        Action { label: "At a Glance"; selected: Art.idle-choice == "glance"; activated => { Art.idle-choice = "glance"; } }
+    }
+    Label { text: "Change slide every " + interval.value + " seconds · 5–3600"; }
     interval := NumberSetting { value: Art.interval; minimum: 5; maximum: 3600; }
     Label { text: "Keep non-library covers for " + age.value + " days · 1–365"; }
     age := NumberSetting { value: Art.days; minimum: 1; maximum: 365; }
     Action { label: "Save"; primary: true; enabled: root.enabled; activated => {
-        root.save(auto.checked ? "true" : "false", interval.value + "", age.value + "");
+        root.save(Art.idle-choice, interval.value + "", age.value + "");
     } }
 }
 

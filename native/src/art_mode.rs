@@ -6,10 +6,22 @@ use serde::Deserialize;
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub automatic: bool,
+    pub idle_mode: String,
     pub interval_seconds: u64,
     pub max_age_days: i32,
     pub available: bool,
     pub generation: String,
+}
+
+impl Settings {
+    pub fn destination(&self) -> &str {
+        match self.idle_mode.as_str() {
+            "glance" => "glance",
+            "art" => "art",
+            "" if self.automatic => "art",
+            _ => "off",
+        }
+    }
 }
 
 #[derive(Default, PartialEq)]
@@ -59,6 +71,14 @@ impl Frame {
     pub fn enter_pinned(&mut self) {
         self.exit();
         self.mode = Mode::Pinned;
+    }
+
+    pub fn clear_slides(&mut self, now: Duration) {
+        *self = Self {
+            mode: std::mem::take(&mut self.mode),
+            shown_at: now,
+            ..Self::default()
+        };
     }
 
     pub fn exit(&mut self) {

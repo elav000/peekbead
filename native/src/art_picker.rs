@@ -4,13 +4,17 @@ use slint::{ComponentHandle, ModelRc, VecModel, platform::WindowEvent};
 use tokio::sync::watch;
 
 use crate::{
-    Art, ArtAlbum, ArtLayer, ArtThumb, Dashboard, NowPlaying,
+    Art, ArtAlbum, ArtLayer, ArtThumb, Dashboard, GlanceView, NowPlaying, PhotoLibrary,
     art_mode::{Frame, Settings},
-    backend::{ArtError, ArtJob, ArtReply, ArtRequest, Snapshot},
+    at_a_glance,
+    backend::{ArtError, ArtJob, ArtReply, ArtRequest, Media, Snapshot},
     cover, dashboard,
 };
 
 const PAGE: usize = 15;
+const FADE: Duration = Duration::from_secs(2);
+const PHOTO_ACCESS: Duration = Duration::from_secs(300);
+const EXPIRED: &str = "Photo access expired.";
 const UNAVAILABLE: &str = "Art Mode unavailable. Check your Jellyfin connection.";
 const RECONNECTING: &str = "PeekBead is reconnecting.";
 const EMPTY: &str =
@@ -23,6 +27,15 @@ fn picker(panel: &str) -> bool {
 pub struct Controller {
     frame: Frame,
     settings: Settings,
+    glance: at_a_glance::Settings,
+    issue: String,
+    now: Duration,
+    requested_at: Duration,
+    pending_photo: Option<slint::Image>,
+    access_until: Option<Duration>,
+    expiry: slint::Timer,
+    controller: std::rc::Weak<RefCell<Self>>,
+    renew_after: Duration,
     connected: bool,
     selected: Option<String>,
     idle: bool,
@@ -34,17 +47,28 @@ pub struct Controller {
 
 impl Controller {
     pub fn install(window: &NowPlaying, jobs: watch::Sender<Option<ArtJob>>) -> Rc<RefCell<Self>> {
-        let controller = Rc::new(RefCell::new(Self {
-            frame: Frame::default(),
-            settings: Settings::default(),
-            connected: false,
-            selected: None,
-            idle: false,
-            playing: false,
-            ids: Vec::new(),
-            serial: 0,
-            jobs,
-        }));
+        let controller = Rc::new_cyclic(|weak| {
+            RefCell::new(Self {
+                controller: weak.clone(),
+                expiry: slint::Timer::default(),
+                frame: Frame::default(),
+                settings: Settings::default(),
+                glance: Default::default(),
+                issue: String::new(),
+                now: Duration::ZERO,
+                requested_at: Duration::ZERO,
+                pending_photo: None,
+                access_until: None,
+                renew_after: Duration::ZERO,
+                connected: false,
+                selected: None,
+                idle: false,
+                playing: false,
+                ids: Vec::new(),
+                serial: 0,
+                jobs,
+            })
+        });
         let art = window.global::<Art>();
         let weak = window.as_weak();
         let state = controller.clone();
@@ -58,12 +82,20 @@ impl Controller {
                 window.global::<Art>().set_query("".into());
             }
             dashboard::navigate(&window, &panel);
-            if picker(&panel) && !state.available() {
+            if panel == "dashboard" {
+                state.open_settings(&window);
+            } else if picker(&panel) && !state.available() {
                 state.unavailable(&window, UNAVAILABLE);
             } else if panel == "albums" {
                 state.start(&window, ArtRequest::Manifest);
             }
         });
+        let weak = window.as_weak();
+        let state = controller.clone();
+        window.global::<GlanceView>().on_dial(at_a_glance::dial);
+        window
+            .global::<GlanceView>()
+            .on_refresh(move |libraries| state.borrow_mut().probe(&weak.unwrap(), libraries));
         let weak = window.as_weak();
         let state = controller.clone();
         art.on_request(move |action, value| {
@@ -92,7 +124,10 @@ impl Controller {
 
     fn activity(&mut self, window: &NowPlaying) {
         self.frame.activity();
-        if self.frame.automatic() && !self.frame.active() {
+        if self.frame.automatic()
+            && !self.frame.active()
+            && !window.global::<GlanceView>().get_active()
+        {
             self.exit(window);
         }
     }
@@ -105,9 +140,17 @@ impl Controller {
         art.set_count(0);
     }
 
-    fn exit(&mut self, window: &NowPlaying) {
+    fn clear_slides(&mut self, window: &NowPlaying) {
         self.jobs.send_replace(None);
-        self.frame.exit();
+        self.frame.clear_slides(self.now);
+        self.pending_photo = None;
+        self.expiry.stop();
+        self.access_until = None;
+        self.renew_after = Duration::ZERO;
+        let glance = window.global::<GlanceView>();
+        glance.set_compact(false);
+        glance.set_first(Default::default());
+        glance.set_second(Default::default());
         self.ids.clear();
         Self::clear_grid(window);
         let art = window.global::<Art>();
@@ -115,6 +158,99 @@ impl Controller {
         art.set_upper(false);
         art.set_first(ArtLayer::default());
         art.set_second(ArtLayer::default());
+    }
+
+    fn exit(&mut self, window: &NowPlaying) {
+        self.clear_slides(window);
+        self.frame.exit();
+        let glance = window.global::<GlanceView>();
+        glance.set_active(false);
+        glance.set_libraries(ModelRc::default());
+        glance.set_library_name("".into());
+    }
+
+    fn open_settings(&mut self, window: &NowPlaying) {
+        let view = window.global::<GlanceView>();
+        view.set_libraries(ModelRc::default());
+        view.set_library_name("".into());
+        view.set_draft(self.glance.options());
+        view.set_folder(self.glance.folder.as_str().into());
+        self.probe(window, true);
+    }
+
+    fn probe(&mut self, window: &NowPlaying, list_libraries: bool) {
+        self.jobs.send_replace(None);
+        let view = window.global::<GlanceView>();
+        let draft = view.get_draft();
+        let status = if !self.connected || draft.generation.is_empty() {
+            RECONNECTING
+        } else if draft.source == "jellyfin" && list_libraries {
+            view.set_libraries(ModelRc::default());
+            view.set_library_name("".into());
+            self.start(window, ArtRequest::Libraries);
+            "Looking for photo libraries…"
+        } else if draft.source == "jellyfin" && draft.library_id.is_empty() {
+            "Choose a photo library."
+        } else if !draft.slideshow {
+            ""
+        } else if draft.source != self.glance.source || draft.library_id != self.glance.library_id {
+            "Save to check this source."
+        } else if draft.source == "covers" && !self.available() {
+            "Connect to Jellyfin to use album covers."
+        } else {
+            self.start(window, ArtRequest::Manifest);
+            "Checking source…"
+        };
+        view.set_status(status.into());
+    }
+
+    fn settings_reply(&mut self, window: &NowPlaying, result: Result<ArtReply, ArtError>) {
+        let view = window.global::<GlanceView>();
+        let draft = view.get_draft();
+        let message = match result {
+            Err(ArtError::Denied) if draft.source == "local" => {
+                "Check that the photo folder exists and is readable."
+            }
+            Err(ArtError::Denied) => {
+                "Access unavailable. Check your Jellyfin sign-in and library permissions."
+            }
+            Err(ArtError::Failed(error)) => {
+                view.set_status(error.into());
+                return;
+            }
+            Ok(ArtReply::Libraries(items)) => {
+                let selected = items
+                    .iter()
+                    .find(|item| item.id == draft.library_id.as_str());
+                let missing = selected.is_none() && !draft.library_id.is_empty();
+                if let Some(item) = selected {
+                    view.set_library_name(item.name.as_str().into());
+                }
+                let rows = items
+                    .into_iter()
+                    .map(|item| PhotoLibrary {
+                        id: item.id.into(),
+                        name: item.name.into(),
+                    })
+                    .collect::<Vec<_>>();
+                if rows.is_empty() {
+                    "No photo libraries are available to this account."
+                } else {
+                    view.set_libraries(Rc::new(VecModel::from(rows)).into());
+                    if missing {
+                        "Saved library unavailable. Choose another library."
+                    } else {
+                        self.probe(window, false);
+                        return;
+                    }
+                }
+            }
+            Ok(ArtReply::Manifest(ids)) if !ids.is_empty() => &self.issue,
+            Ok(ArtReply::Manifest(_)) if draft.source == "covers" => "No saved album covers.",
+            Ok(ArtReply::Manifest(_)) => "No photos found.",
+            _ => return,
+        };
+        view.set_status(message.into());
     }
 
     fn unavailable(&mut self, window: &NowPlaying, message: &str) {
@@ -131,27 +267,97 @@ impl Controller {
         self.connected = false;
         self.idle = false;
         self.playing = false;
-        if self.frame.active() {
-            // Hold the visible slide, but never fetch until the subscription confirms scope.
+        self.frame.activity();
+        let view = window.global::<GlanceView>();
+        if self.frame.active() || view.get_active() {
+            // Hold only until the independent photo deadline; never advance offline.
             self.jobs.send_replace(None);
         } else {
             self.unavailable(window, RECONNECTING);
+            view.set_status(RECONNECTING.into());
         }
     }
 
     pub fn sync(&mut self, window: &NowPlaying, snapshot: &Snapshot, now: Duration) {
+        self.now = now;
         let changed = snapshot.art_mode.generation != self.settings.generation
             || snapshot.art_mode.available != self.settings.available;
+        let destination_changed = self.settings.destination() != snapshot.art_mode.destination();
+        let next = &snapshot.at_a_glance;
+        let generation_changed = next.generation != self.glance.generation;
+        let layout_changed = next.source != self.glance.source
+            || next.slideshow != self.glance.slideshow
+            || next.library_id != self.glance.library_id;
+        let seconds_changed = next.second_hand != self.glance.second_hand;
         self.settings = snapshot.art_mode.clone();
+        self.glance.clone_from(next);
         let dashboard = window.global::<Dashboard>();
-        if !self.connected
-            && dashboard.get_panel() == "art"
-            && dashboard.get_notice() == RECONNECTING
-        {
+        let view = window.global::<GlanceView>();
+        let reconnect = !self.connected;
+        self.connected = true;
+        view.set_second_hand(next.second_hand);
+        if reconnect && dashboard.get_panel() == "art" && dashboard.get_notice() == RECONNECTING {
             dashboard.set_notice("".into());
         }
-        self.connected = true;
-        if changed {
+        let selected_changed = self.selected != snapshot.selected;
+        if destination_changed || selected_changed {
+            self.selected.clone_from(&snapshot.selected);
+            self.frame.activity();
+            if self.frame.automatic()
+                && (destination_changed || view.get_active() || !self.frame.active())
+            {
+                self.exit(window);
+            }
+        }
+        let state = snapshot
+            .selected()
+            .filter(|_| snapshot.status == "ready" && !snapshot.updates_paused)
+            .map(|d| d.state.as_str());
+        self.idle = matches!(state, Some("paused" | "idle"));
+        self.playing = state == Some("playing");
+        let slides_changed =
+            layout_changed || generation_changed || (changed && next.source == "covers");
+        if slides_changed {
+            self.issue.clear();
+        }
+        if view.get_active() {
+            if slides_changed {
+                self.clear_slides(window);
+                if generation_changed && !layout_changed && next.source == "jellyfin" {
+                    // A denied relist can itself rotate generation. Do not create a retry loop.
+                    self.issue = "Photo access changed. Check your Jellyfin library.".into();
+                } else {
+                    self.start_glance(window);
+                }
+            } else if reconnect && !self.frame.active() {
+                self.start_glance(window);
+            }
+        } else if dashboard.get_panel() == "dashboard" {
+            if reconnect || layout_changed || generation_changed {
+                if !reconnect && !layout_changed && view.get_draft().source == "jellyfin" {
+                    self.jobs.send_replace(None);
+                    view.set_draft(next.options());
+                    view.set_libraries(ModelRc::default());
+                    view.set_library_name("".into());
+                    view.set_status("Access changed. Select Jellyfin photos to try again.".into());
+                } else {
+                    self.open_settings(window);
+                }
+            } else {
+                if changed && view.get_draft().source == "covers" {
+                    self.probe(window, false);
+                }
+                if seconds_changed {
+                    let mut draft = view.get_draft();
+                    draft.second_hand = next.second_hand;
+                    view.set_draft(draft);
+                }
+            }
+        } else if changed
+            && (self.settings.destination() != "glance"
+                || self.frame.active()
+                || picker(&dashboard.get_panel()))
+        {
             self.unavailable(
                 window,
                 if self.available() {
@@ -161,44 +367,115 @@ impl Controller {
                 },
             );
         }
-        if self.selected != snapshot.selected {
-            self.activity(window);
-            self.selected.clone_from(&snapshot.selected);
-        }
-        let ready = snapshot.status == "ready" && !snapshot.updates_paused;
-        let state = snapshot
-            .selected()
-            .filter(|_| ready)
-            .map(|d| d.state.as_str());
-        self.idle = matches!(state, Some("paused" | "idle"));
-        self.playing = state == Some("playing");
         self.tick(window, now);
     }
 
+    fn start_glance(&mut self, window: &NowPlaying) {
+        let view = window.global::<GlanceView>();
+        if !view.get_active() {
+            dashboard::navigate(window, "");
+            view.set_active(true);
+            window.invoke_focus_frame();
+            dashboard::clock(window);
+        }
+        view.set_covers(self.glance.source == "covers");
+        if self.glance.slideshow && self.connected && (!view.get_covers() || self.available()) {
+            self.start(window, ArtRequest::Manifest);
+        }
+    }
+
+    fn authorize(&mut self, window: &NowPlaying) {
+        // Measure from the request, never response arrival or local wall time. The
+        // one-shot also fires when rotation or the subscription is stalled.
+        let end = self.requested_at + PHOTO_ACCESS;
+        self.access_until = Some(end);
+        self.renew_after = Duration::ZERO;
+        let state = self.controller.clone();
+        let weak = window.as_weak();
+        self.expiry.start(
+            slint::TimerMode::SingleShot,
+            end.saturating_sub(self.now),
+            move || {
+                if let (Some(state), Some(window)) = (state.upgrade(), weak.upgrade()) {
+                    let mut state = state.borrow_mut();
+                    state.now = end;
+                    state.expired(&window, end);
+                }
+            },
+        );
+    }
+
+    fn expired(&mut self, window: &NowPlaying, now: Duration) -> bool {
+        if self.access_until.is_some_and(|end| now >= end) {
+            self.clear_slides(window);
+            self.issue = EXPIRED.into();
+            return true;
+        }
+        false
+    }
+
     pub fn tick(&mut self, window: &NowPlaying, now: Duration) {
+        self.now = now;
+        if self.expired(window, now) {
+            return;
+        }
         let dashboard = window.global::<Dashboard>();
-        let host = self.settings.automatic
+        let glance = window.global::<GlanceView>().get_active();
+        let destination = self.settings.destination();
+        let host = destination != "off"
             && window.get_visible_view()
             && !window.get_menu_open()
             && dashboard.get_panel().is_empty()
             && dashboard.get_screen() == "jellyfin"
             && !matches!(dashboard.get_setup_state().as_str(), "waiting" | "starting");
         let automatic = self.frame.automatic();
-        self.frame
-            .tick(now, host && self.available() && self.idle, self.playing);
-        if automatic && (!host || !self.frame.automatic()) {
+        if automatic && (!host || (glance && self.connected && !self.idle)) {
             self.exit(window);
-        } else if !automatic && self.frame.automatic() {
-            self.start(window, ArtRequest::Manifest);
-        } else if self.available()
-            && self.frame.active()
-            && !self.frame.pinned()
-            && self.jobs.borrow().is_none()
-        {
-            let elapsed = now.saturating_sub(self.frame.shown_at);
-            if elapsed >= Duration::from_secs(self.settings.interval_seconds) {
+            return;
+        }
+        if !self.connected {
+            return;
+        }
+        self.frame.tick(
+            now,
+            host && (destination == "glance" || self.available()) && self.idle,
+            self.playing,
+        );
+        if automatic && !self.frame.automatic() {
+            self.exit(window);
+            return;
+        }
+        if !automatic && self.frame.automatic() {
+            if destination == "glance" {
+                self.start_glance(window);
+            } else {
                 self.start(window, ArtRequest::Manifest);
-            } else if self.frame.needs_preload && elapsed >= Duration::from_secs(2) {
+            }
+            return;
+        }
+        if self.jobs.borrow().is_some() || self.frame.pinned() {
+            return;
+        }
+        if let Some(end) = self.access_until
+            && now + Duration::from_secs(60) >= end
+            && now >= self.renew_after
+        {
+            self.start(
+                window,
+                ArtRequest::Validate(self.frame.current().unwrap().into()),
+            );
+            return;
+        }
+        let rotating = if glance {
+            self.glance.slideshow && (self.glance.source != "covers" || self.available())
+        } else {
+            self.available() && self.frame.active()
+        };
+        if rotating {
+            let elapsed = now.saturating_sub(self.frame.shown_at);
+            if elapsed >= Duration::from_secs(self.settings.interval_seconds.max(5)) {
+                self.start(window, ArtRequest::Manifest);
+            } else if self.frame.needs_preload && elapsed >= FADE {
                 // Reuse the outgoing layer only once the two-second fade has finished.
                 self.frame.needs_preload = false;
                 self.draw(window, true, now);
@@ -217,15 +494,43 @@ impl Controller {
                 .into(),
             );
         }
+        let view = window.global::<GlanceView>();
+        let media = if window.global::<Dashboard>().get_panel() == "dashboard" {
+            if view.get_draft().source == "covers" {
+                Media::Covers
+            } else {
+                Media::Photos
+            }
+        } else if view.get_active() {
+            if view.get_covers() {
+                Media::Covers
+            } else {
+                Media::Photos
+            }
+        } else {
+            Media::Fullscreen
+        };
+        self.requested_at = self.now;
         self.serial += 1;
         self.jobs.send_replace(Some(ArtJob {
             serial: self.serial,
-            generation: self.settings.generation.clone(),
+            media,
+            generation: if media == Media::Photos {
+                self.glance.generation.clone()
+            } else {
+                self.settings.generation.clone()
+            },
             request,
         }));
     }
 
     fn request(&mut self, window: &NowPlaying, action: &str, value: &str) {
+        if action == "glance" {
+            self.exit(window);
+            self.frame.enter_manual();
+            self.start_glance(window);
+            return;
+        }
         if !self.available() {
             self.unavailable(window, UNAVAILABLE);
             return;
@@ -283,7 +588,15 @@ impl Controller {
 
     fn stage(&self, window: &NowPlaying, layer: ArtLayer) {
         let art = window.global::<Art>();
-        if !self.frame.active() || art.get_upper() {
+        let view = window.global::<GlanceView>();
+        let first = !self.frame.active() || art.get_upper();
+        if view.get_active() {
+            if first {
+                view.set_first(layer.cover);
+            } else {
+                view.set_second(layer.cover);
+            }
+        } else if first {
             art.set_first(layer);
         } else {
             art.set_second(layer);
@@ -302,6 +615,16 @@ impl Controller {
                 .any(|id| Some(id.as_str()) == self.frame.current())
             {
                 self.frame.shown_at = now;
+            } else if window.global::<GlanceView>().get_active() {
+                self.issue = if self.glance.source == "covers" {
+                    EMPTY
+                } else if self.ids.is_empty() {
+                    "No photos found."
+                } else {
+                    "No usable photos. Check the image files."
+                }
+                .into();
+                self.clear_slides(window);
             } else {
                 self.exit(window);
                 if window.global::<Dashboard>().get_panel() == "art" {
@@ -325,9 +648,30 @@ impl Controller {
 
     fn show(&mut self, window: &NowPlaying, id: String, now: Duration) {
         let art = window.global::<Art>();
-        if self.frame.active() {
+        let view = window.global::<GlanceView>();
+        let cut = self.access_until.is_some_and(|end| end <= now + FADE);
+        if view.get_active() {
+            self.issue.clear();
+            if self.glance.source == "jellyfin" {
+                if self.requested_at + PHOTO_ACCESS <= now {
+                    self.clear_slides(window);
+                    self.issue = EXPIRED.into();
+                    return;
+                }
+                self.authorize(window);
+            }
+            view.set_compact(true);
+        }
+        if cut {
+            // Do not fade an outgoing photo past its own authorization deadline.
+            if !art.get_upper() {
+                view.set_first(view.get_second());
+            }
+            view.set_second(Default::default());
+            art.set_upper(false);
+        } else if self.frame.active() {
             art.set_upper(!art.get_upper());
-        } else {
+        } else if !view.get_active() {
             Self::clear_grid(window);
             if self.frame.pinned() {
                 self.ids.clear();
@@ -347,21 +691,67 @@ impl Controller {
         result: Result<ArtReply, ArtError>,
         now: Duration,
     ) {
-        if self
-            .jobs
-            .borrow()
-            .as_ref()
-            .is_none_or(|job| job.serial != serial || job.generation != self.settings.generation)
-        {
+        self.now = now;
+        if self.expired(window, now) {
+            return;
+        }
+        let Some(job) = self.jobs.borrow().clone() else {
+            return;
+        };
+        if job.serial != serial {
             return;
         }
         self.jobs.send_replace(None);
+        if window.global::<Dashboard>().get_panel() == "dashboard" {
+            self.settings_reply(window, result);
+            return;
+        }
+        let glance = window.global::<GlanceView>().get_active();
+        let private = glance && self.glance.source == "jellyfin";
+        let renewing = matches!(&job.request, ArtRequest::Validate(id) if Some(id.as_str()) == self.frame.current());
         let dashboard = window.global::<Dashboard>();
         let art = window.global::<Art>();
         if picker(&dashboard.get_panel()) {
             dashboard.set_notice("".into());
         }
         match result {
+            Err(ArtError::Denied) if glance => {
+                self.clear_slides(window);
+                self.issue = if self.glance.source == "local" {
+                    "Check the photo folder."
+                } else {
+                    "Check your Jellyfin sign-in and library permissions."
+                }
+                .into();
+            }
+            Err(ArtError::Failed(message)) if glance => {
+                self.issue = message;
+                if renewing {
+                    self.renew_after = now + Duration::from_secs(15);
+                } else if self.frame.active() {
+                    self.frame.shown_at = now;
+                } else {
+                    self.clear_slides(window);
+                }
+            }
+            Ok(ArtReply::Validated) if renewing => {
+                self.authorize(window);
+            }
+            Ok(ArtReply::Validated) => {
+                if let (Some(id), Some(cover)) =
+                    (self.frame.preloaded.take(), self.pending_photo.take())
+                {
+                    self.stage(
+                        window,
+                        ArtLayer {
+                            cover,
+                            ..Default::default()
+                        },
+                    );
+                    self.show(window, id, now);
+                }
+            }
+            Ok(ArtReply::Libraries(_)) => {}
             Err(ArtError::Denied) => self.unavailable(window, UNAVAILABLE),
             Err(ArtError::Failed(message)) => self.failed(window, &message, now),
             Ok(ArtReply::Manifest(ids)) if dashboard.get_panel() == "albums" => {
@@ -397,9 +787,24 @@ impl Controller {
             }
             Ok(ArtReply::Pinned(id)) => self.request(window, "display", &id),
             Ok(ArtReply::Manifest(ids)) => {
+                if private
+                    && self
+                        .frame
+                        .current()
+                        .is_some_and(|current| !ids.iter().any(|id| id == current))
+                {
+                    self.clear_slides(window);
+                    self.issue = "Photo removed from the library.".into();
+                    return;
+                }
                 self.frame.refresh(&ids);
+                if self.frame.preloaded.is_none() {
+                    self.pending_photo = None;
+                }
                 self.ids = ids;
-                if let Some(id) = self.frame.preloaded.take() {
+                if private && let Some(id) = self.frame.preloaded.clone() {
+                    self.start(window, ArtRequest::Validate(id));
+                } else if let Some(id) = self.frame.preloaded.take() {
                     self.show(window, id, now);
                 } else {
                     self.draw(window, false, now);
@@ -424,9 +829,19 @@ impl Controller {
             }) => {
                 let layer = ArtLayer {
                     cover: cover::image(&slide.cover),
-                    fill: cover::image(&slide.fill),
+                    fill: if glance {
+                        Default::default()
+                    } else {
+                        cover::image(&slide.fill)
+                    },
                 };
-                self.stage(window, layer);
+                if private && preload {
+                    // Keep unverified photos out of both rendered layers. Even the
+                    // lower layer can show through a slow, unfinished fade.
+                    self.pending_photo = Some(layer.cover);
+                } else {
+                    self.stage(window, layer);
+                }
                 if preload {
                     self.frame.preloaded = Some(id);
                 } else {
@@ -441,37 +856,14 @@ impl Controller {
 mod art_mode_native {
     use super::*;
     use crate::backend::Album;
-    use crate::ui_tests::{button, capture, touchscreen};
+    use crate::ui_tests::{capture, key, press, tap, touchscreen};
     use i_slint_backend_testing::mock_elapsed_time;
     use serde_json::json;
     use slint::{
         LogicalPosition, Model,
-        platform::{Key, PointerEventButton, WindowEvent},
+        platform::{Key, WindowEvent},
     };
     use std::time::Instant;
-
-    fn tap(app: &NowPlaying, position: LogicalPosition) {
-        let button = PointerEventButton::Left;
-        app.window()
-            .dispatch_event(WindowEvent::PointerPressed { position, button });
-        app.window()
-            .dispatch_event(WindowEvent::PointerReleased { position, button });
-        mock_elapsed_time(Duration::from_millis(50));
-    }
-
-    fn press(app: &NowPlaying, label: &str) {
-        let element = button(app, label);
-        let pos = element.absolute_position();
-        let size = element.size();
-        assert!(
-            pos.y >= 0. && pos.x >= 0. && pos.y + size.height <= 480. && pos.x + size.width <= 800.,
-            "{label}: {pos:?} {size:?}"
-        );
-        tap(
-            app,
-            LogicalPosition::new(pos.x + size.width / 2., pos.y + size.height / 2.),
-        );
-    }
 
     fn snapshot(state: &str, generation: &str) -> Snapshot {
         serde_json::from_value(json!({
@@ -635,14 +1027,6 @@ mod art_mode_native {
         assert_eq!(dashboard.get_panel(), "art");
         assert_eq!(art.get_albums().row_count(), 0);
         assert!(!art.get_active());
-    }
-
-    fn key(app: &NowPlaying, text: impl Into<slint::SharedString>) {
-        let text = text.into();
-        app.window()
-            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-        app.window()
-            .dispatch_event(WindowEvent::KeyReleased { text });
     }
 
     #[test]
@@ -1003,7 +1387,7 @@ mod art_mode_native {
         dashboard.on_send(move |action, a, b, c| {
             *copy.borrow_mut() = dashboard::command(&action, &a, &b, &c)
         });
-        for label in ["Display menu", "Settings", "Art Mode"] {
+        for label in ["Display menu", "Settings", "Idle & Art Mode"] {
             press(&app, label);
         }
         capture(&app, "art-settings.png");
@@ -1013,7 +1397,7 @@ mod art_mode_native {
         assert_eq!(command.endpoint, "art-mode");
         assert_eq!(
             command.payload,
-            json!({"automatic":true,"intervalSeconds":6,"maxAgeDays":73})
+            json!({"idleMode":"art","intervalSeconds":6,"maxAgeDays":73})
         );
         press(&app, "Close");
         dashboard.set_screen("services".into());

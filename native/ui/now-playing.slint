@@ -1,3 +1,5 @@
+import { GlanceView, GlanceFrame } from "at-a-glance.slint";
+export { GlanceOptions, Readings, PhotoLibrary } from "at-a-glance.slint";
 import { Palette } from "std-widgets.slint";
 import { ActivityArea, ArtFrame, Art } from "art-mode.slint";
 export { ArtLayer, ArtThumb, ArtAlbum } from "art-mode.slint";
@@ -5,7 +7,7 @@ import { Colors } from "colors.slint";
 import { Action, Label, Note, Marquee } from "widgets.slint";
 import { Dashboard, Panels, ServicesScreen } from "panels.slint";
 export { TouchSettings, Levels, LevelEdits } from "touch-settings.slint";
-export { Colors, Dashboard, Art }
+export { Colors, Dashboard, Art, GlanceView }
 export { DeviceRow, ServiceRow, CityRow, Named } from "panels.slint";
 
 component HeaderButton inherits Rectangle {
@@ -216,7 +218,7 @@ export component NowPlaying inherits Window {
 
     keyboard := FocusScope {
         capture-key-pressed(event) => {
-            if Art.active {
+            if Art.active || GlanceView.active {
                 if event.text == Key.Escape { Art.dismiss(); }
                 accept
             } else {
@@ -538,5 +540,6 @@ export component NowPlaying inherits Window {
             close => { root.close-panel(); }
         }
         if Art.active: ArtFrame {}
+        if GlanceView.active: GlanceFrame {}
     }
 }

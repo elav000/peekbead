@@ -25,6 +25,7 @@ pub struct Snapshot {
     pub themes: Vec<(String, String)>,
     pub cover_style: CoverStyle,
     pub art_mode: crate::art_mode::Settings,
+    pub at_a_glance: crate::at_a_glance::Settings,
     pub art_library: crate::touch_settings::Library,
     pub brightness: Option<crate::touch_settings::Brightness>,
     pub title_scroll: TitleScroll,
@@ -94,6 +95,8 @@ pub struct Glance {
     pub unit: String,
     pub location: Option<City>,
     pub observation: Option<Weather>,
+    #[serde(default, deserialize_with = "crate::at_a_glance::details")]
+    pub details: Option<crate::at_a_glance::Details>,
     pub status: String,
 }
 
@@ -322,14 +325,24 @@ async fn send_command(
 #[derive(Clone)]
 pub enum ArtRequest {
     Manifest,
+    Libraries,
+    Validate(String),
     Thumbnails(Vec<String>),
     Search(String),
     Pin(String),
     Slide { id: String, preload: bool },
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Media {
+    Fullscreen,
+    Covers,
+    Photos,
+}
+
 #[derive(Clone)]
 pub struct ArtJob {
+    pub media: Media,
     pub serial: u64,
     pub generation: String,
     pub request: ArtRequest,
@@ -342,7 +355,15 @@ pub struct Album {
     pub artist: String,
 }
 
+#[derive(Deserialize)]
+pub struct Library {
+    pub id: String,
+    pub name: String,
+}
+
 pub enum ArtReply {
+    Libraries(Vec<Library>),
+    Validated,
     Manifest(Vec<String>),
     Thumbnails(Vec<Option<RgbaImage>>),
     Albums(Vec<Album>),
@@ -399,9 +420,13 @@ async fn fetch_art(
     origin: &str,
     job: ArtJob,
 ) -> Result<ArtReply, ArtError> {
+    if job.media == Media::Photos {
+        return fetch_photo(client, origin, job).await;
+    }
     let generation = &job.generation;
     let read = |id: Option<&str>, thumb| cover_request(client, origin, generation, id, thumb);
     match job.request {
+        ArtRequest::Libraries | ArtRequest::Validate(_) => unreachable!("photos only"),
         ArtRequest::Manifest => Ok(ArtReply::Manifest(art_json(read(None, false)).await?)),
         ArtRequest::Thumbnails(ids) => {
             use futures_util::{TryStreamExt, stream};
@@ -432,10 +457,16 @@ async fn fetch_art(
                 None
             } else {
                 let bytes = response.error_for_status()?.bytes().await?;
-                tokio::task::spawn_blocking(move || crate::cover::Slide::decode(&bytes))
-                    .await
-                    .ok()
-                    .flatten()
+                tokio::task::spawn_blocking(move || {
+                    if job.media == Media::Covers {
+                        crate::cover::Slide::compact(&bytes, true)
+                    } else {
+                        crate::cover::Slide::decode(&bytes)
+                    }
+                })
+                .await
+                .ok()
+                .flatten()
             };
             Ok(ArtReply::Slide {
                 id,
@@ -461,6 +492,87 @@ async fn fetch_art(
             let result: Pin = art_post(client, origin, "art-pin", body).await?;
             Ok(ArtReply::Pinned(result.id))
         }
+    }
+}
+
+async fn fetch_photo(
+    client: &reqwest::Client,
+    origin: &str,
+    job: ArtJob,
+) -> Result<ArtReply, ArtError> {
+    use reqwest::StatusCode;
+    let mut url = reqwest::Url::parse(origin).expect("local service origin");
+    {
+        let mut path = url.path_segments_mut().expect("local HTTP URL");
+        path.extend(["api", "photos"]);
+        match &job.request {
+            ArtRequest::Libraries => {
+                path.push("libraries");
+            }
+            ArtRequest::Slide { id, .. } | ArtRequest::Validate(id) => {
+                path.push(id);
+            }
+            ArtRequest::Manifest => {}
+            _ => unreachable!("cover-only request"),
+        }
+    }
+    let mut request = client
+        .get(url)
+        .query(&[("generation", &job.generation)])
+        .timeout(Duration::from_secs(20));
+    if matches!(job.request, ArtRequest::Validate(_)) {
+        request = request.query(&[("validate", 1)]);
+    }
+    let unavailable = |_| ArtError::Failed("Could not load photos. Try again.".into());
+    let response = request.send().await.map_err(unavailable)?;
+    let status = response.status();
+    // Never wait for a possibly stalled error body before dropping private frames.
+    if matches!(status.as_u16(), 401 | 403 | 404 | 409) {
+        return Err(ArtError::Denied);
+    }
+    if status == StatusCode::UNPROCESSABLE_ENTITY
+        && let ArtRequest::Slide { id, preload } = job.request
+    {
+        return Ok(ArtReply::Slide {
+            id,
+            preload,
+            pixels: None,
+        });
+    }
+    if !status.is_success() {
+        let body = response.json::<Value>().await.unwrap_or_default();
+        return Err(ArtError::Failed(
+            body["error"]
+                .as_str()
+                .unwrap_or("Could not load photos.")
+                .into(),
+        ));
+    }
+    match job.request {
+        ArtRequest::Libraries => Ok(ArtReply::Libraries(
+            response.json().await.map_err(unavailable)?,
+        )),
+        ArtRequest::Manifest => Ok(ArtReply::Manifest(
+            response.json().await.map_err(unavailable)?,
+        )),
+        ArtRequest::Validate(_) if status == StatusCode::NO_CONTENT => Ok(ArtReply::Validated),
+        ArtRequest::Validate(_) => Err(ArtError::Failed(
+            "Photo access could not be confirmed.".into(),
+        )),
+        ArtRequest::Slide { id, preload } => {
+            let bytes = response.bytes().await.map_err(unavailable)?;
+            let pixels =
+                tokio::task::spawn_blocking(move || crate::cover::Slide::compact(&bytes, false))
+                    .await
+                    .ok()
+                    .flatten();
+            Ok(ArtReply::Slide {
+                id,
+                preload,
+                pixels,
+            })
+        }
+        _ => unreachable!("cover-only request"),
     }
 }
 
@@ -504,6 +616,61 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    async fn glance_photo_validation_and_denial_do_not_wait_for_the_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let client = reqwest::Client::new();
+        for status in [204, 401, 403, 404, 409, 422, 502] {
+            let request = if status == 422 {
+                ArtRequest::Slide {
+                    id: "x/y".into(),
+                    preload: false,
+                }
+            } else {
+                ArtRequest::Validate("x/y".into())
+            };
+            let job = ArtJob {
+                serial: 1,
+                generation: "a +".into(),
+                media: Media::Photos,
+                request,
+            };
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let query = if status == 422 { "" } else { "&validate=1" };
+                assert_eq!(
+                    line,
+                    format!("GET /api/photos/x%2Fy?generation=a+%2B{query} HTTP/1.1\r\n")
+                );
+                let length = if status == 502 { 0 } else { 100 };
+                let headers = format!(
+                    "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n"
+                );
+                stream
+                    .get_mut()
+                    .write_all(headers.as_bytes())
+                    .await
+                    .unwrap();
+                stream
+            };
+            let (_, result) = tokio::join!(
+                server,
+                timeout(Duration::from_secs(2), fetch_art(&client, &origin, job))
+            );
+            let result = result.unwrap();
+            match status {
+                204 => assert!(matches!(result, Ok(ArtReply::Validated))),
+                422 => assert!(matches!(result, Ok(ArtReply::Slide { pixels: None, .. }))),
+                502 => assert!(matches!(result, Err(ArtError::Failed(_)))),
+                _ => assert!(matches!(result, Err(ArtError::Denied))),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn manifest_reports_the_cover_storage_error() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -519,6 +686,7 @@ mod tests {
             ArtJob {
                 serial: 1,
                 generation: "a".into(),
+                media: Media::Fullscreen,
                 request: ArtRequest::Manifest,
             },
         )

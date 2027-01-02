@@ -1,5 +1,6 @@
 mod art_mode;
 mod art_picker;
+mod at_a_glance;
 mod backend;
 mod cover;
 mod dashboard;
@@ -415,7 +416,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sender = commands.clone();
     window.on_control(move |action| {
         let Some(window) = weak.upgrade() else { return };
-        if window.global::<Art>().get_active() || window.get_busy() || !window.get_can_control() {
+        if window.global::<Art>().get_active()
+            || window.global::<GlanceView>().get_active()
+            || window.get_busy()
+            || !window.get_can_control()
+        {
             return;
         }
         if !matches!(action.as_str(), "PreviousTrack" | "PlayPause" | "NextTrack") {
@@ -470,6 +475,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
 
+    let weak = window.as_weak();
+    let commands_for_glance = commands.clone();
+    window.global::<GlanceView>().on_save(move |options| {
+        let Some(window) = weak.upgrade() else { return };
+        let dashboard = window.global::<Dashboard>();
+        if !dashboard.get_sending()
+            && commands_for_glance
+                .try_send(at_a_glance::command(options))
+                .is_ok()
+        {
+            dashboard.set_sending(true);
+        }
+    });
     let weak = window.as_weak();
     let mut state = DisplayState::new(&window, art);
     let clock = Instant::now();
@@ -526,8 +544,43 @@ fn run_window(
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+    use i_slint_backend_testing::mock_elapsed_time;
     use i_slint_backend_testing::{ElementHandle, TestingBackend, TestingBackendOptions};
-    use slint::PhysicalSize;
+    use slint::{
+        LogicalPosition, PhysicalSize,
+        platform::{PointerEventButton, WindowEvent},
+    };
+
+    pub(crate) fn tap(app: &NowPlaying, position: LogicalPosition) {
+        let button = PointerEventButton::Left;
+        app.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        app.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        mock_elapsed_time(Duration::from_millis(50));
+    }
+
+    pub(crate) fn press(app: &NowPlaying, label: &str) {
+        let element = button(app, label);
+        let pos = element.absolute_position();
+        let size = element.size();
+        assert!(
+            pos.y >= 0. && pos.x >= 0. && pos.y + size.height <= 480. && pos.x + size.width <= 800.,
+            "{label}: {pos:?} {size:?}"
+        );
+        tap(
+            app,
+            LogicalPosition::new(pos.x + size.width / 2., pos.y + size.height / 2.),
+        );
+    }
+
+    pub(crate) fn key(app: &NowPlaying, text: impl Into<slint::SharedString>) {
+        let text = text.into();
+        app.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        app.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+    }
 
     pub(crate) fn button(app: &NowPlaying, label: &str) -> ElementHandle {
         ElementHandle::find_by_accessible_label(app, label)
