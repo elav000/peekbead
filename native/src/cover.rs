@@ -29,16 +29,84 @@ pub struct Slide {
     pub fill: RgbaImage,
 }
 
+// Keep these thresholds and stops in sync with backgroundPalette in web/art-mode.js.
+fn palette(sample: &RgbaImage) -> Option<([u8; 3], [u8; 3])> {
+    let count = sample.width() * sample.height();
+    let mut hist = [[0u32; 256]; 3];
+    for p in sample.pixels() {
+        for (channel, bins) in hist.iter_mut().enumerate() {
+            bins[p[channel] as usize] += 1;
+        }
+    }
+    let median = hist.map(|bins| {
+        let mut sum = 0;
+        bins.iter()
+            .position(|n| {
+                sum += n;
+                sum > count / 2
+            })
+            .unwrap_or(0) as u8
+    });
+    let mut flat = 0;
+    let mut accent = [0u32; 3];
+    let mut accents = 0;
+    for p in sample.pixels() {
+        if (0..3).all(|i| p[i].abs_diff(median[i]) <= 24) {
+            flat += 1;
+        }
+        let high = p[0].max(p[1]).max(p[2]);
+        let low = p[0].min(p[1]).min(p[2]);
+        if high >= 96 && high - low >= 64 {
+            accents += 1;
+            for i in 0..3 {
+                accent[i] += u32::from(p[i]);
+            }
+        }
+    }
+    if count == 0 || flat * 5 < count * 4 {
+        return None;
+    }
+    if median.iter().all(|&c| c <= 32) {
+        let inner = if accents * 100 >= count {
+            accent.map(|sum| 38 + (sum / accents / 3) as u8)
+        } else {
+            [64, 66, 72]
+        };
+        return Some((inner, [9, 10, 13]));
+    }
+    if median.iter().all(|&c| c >= 224) {
+        return Some(([130, 124, 116], [44, 42, 41]));
+    }
+    Some((median.map(|c| 36 + c / 5 * 2), median.map(|c| 8 + c / 10)))
+}
+
+fn background(sample: &RgbaImage) -> RgbaImage {
+    if let Some((inner, outer)) = palette(sample) {
+        // Slint crops this square to the viewport. Keep the bright stop near the sleeve edge.
+        return RgbaImage::from_fn(96, 96, |x, y| {
+            let radius = (x as f32 - 47.5).hypot(y as f32 - 47.5) / 96.0;
+            let t = ((radius - 0.24) / 0.36).clamp(0.0, 1.0);
+            let t = t * t * (3.0 - 2.0 * t);
+            let channel = |i: usize| {
+                (f32::from(inner[i]) * (1.0 - t) + f32::from(outer[i]) * t).round() as u8
+            };
+            image::Rgba([channel(0), channel(1), channel(2), 255])
+        });
+    }
+    let mut fill = image::imageops::blur(sample, 3.0);
+    for pixel in fill.pixels_mut() {
+        for channel in &mut pixel.0[..3] {
+            *channel = (u16::from(*channel) * 35 / 100) as u8;
+        }
+    }
+    fill
+}
+
 impl Slide {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let cover = image::load_from_memory(bytes).ok()?;
         let small = cover.thumbnail(96, 96).into_rgba8();
-        let mut fill = image::imageops::blur(&small, 3.0);
-        for pixel in fill.pixels_mut() {
-            for channel in &mut pixel.0[..3] {
-                *channel = (u16::from(*channel) * 35 / 100) as u8;
-            }
-        }
+        let fill = background(&small);
         Some(Self {
             cover: cover.into_rgba8(),
             fill,
@@ -52,4 +120,67 @@ pub fn image(pixels: &RgbaImage) -> Image {
         pixels.width(),
         pixels.height(),
     ))
+}
+
+#[cfg(test)]
+mod adaptive_background {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn photographs_and_grayscale_keep_the_original_blur() {
+        let bytes = include_bytes!("../../web/demo-cover.webp");
+        let demo = image::load_from_memory(bytes)
+            .unwrap()
+            .thumbnail(96, 96)
+            .into_rgba8();
+        assert_eq!(palette(&demo), None);
+        let mut expected = image::imageops::blur(&demo, 3.0);
+        for pixel in expected.pixels_mut() {
+            for channel in &mut pixel.0[..3] {
+                *channel = (u16::from(*channel) * 35 / 100) as u8;
+            }
+        }
+        assert!(Slide::decode(bytes).unwrap().fill == expected);
+        let ramp = RgbaImage::from_fn(96, 96, |x, _| {
+            let v = (x * 255 / 95) as u8;
+            Rgba([v, v, v, 255])
+        });
+        assert_eq!(palette(&ramp), None);
+    }
+
+    #[test]
+    fn dark_accents_ignore_type_and_noise() {
+        let mut sample = RgbaImage::from_fn(100, 50, |x, y| match x {
+            0..=4 => Rgba([240, 240, 240, 255]),
+            5 if y == 0 => Rgba([255, 0, 0, 255]),
+            _ => Rgba([x as u8 % 10, 4, 7, 255]),
+        });
+        assert_eq!(palette(&sample), Some(([64, 66, 72], [9, 10, 13])));
+        for x in 10..14 {
+            for y in 0..50 {
+                sample.put_pixel(x, y, Rgba([240, 24, 12, 255]));
+            }
+        }
+        let (inner, _) = palette(&sample).unwrap();
+        assert!(inner[0] > inner[1] + 40);
+    }
+
+    #[test]
+    fn flat_sleeves_have_shaded_margins_and_untouched_art() {
+        for (color, inner, outer) in [
+            ([0, 0, 0, 255], [64, 66, 72], [9, 10, 13]),
+            ([255; 4], [130, 124, 116], [44, 42, 41]),
+            ([0, 0, 240, 255], [36, 36, 132], [8, 8, 32]),
+        ] {
+            let source = RgbaImage::from_pixel(96, 96, Rgba(color));
+            assert_eq!(palette(&source), Some((inner, outer)));
+            let mut png = std::io::Cursor::new(Vec::new());
+            source.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            let slide = Slide::decode(png.get_ref()).unwrap();
+            assert!(source == slide.cover);
+            assert_ne!(slide.fill.get_pixel(20, 48), slide.fill.get_pixel(0, 0));
+            assert_eq!(slide.fill.get_pixel(0, 0), slide.fill.get_pixel(95, 95));
+        }
+    }
 }
