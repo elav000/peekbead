@@ -26,16 +26,32 @@ use crate::{
     settings,
 };
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum IdleMode {
+    Off,
+    Art,
+    Glance,
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ArtPreferences {
-    automatic: bool,
+    idle_mode: IdleMode,
     interval_seconds: u32,
     max_age_days: u32,
 }
 
 impl ArtPreferences {
-    fn parse(value: Value) -> Option<Self> {
+    fn parse(mut value: Value, current: Option<IdleMode>) -> Option<Self> {
+        let fields = value.as_object_mut()?;
+        let legacy = match fields.remove("automatic") {
+            Some(flag) if flag.as_bool()? => IdleMode::Art,
+            Some(_) if current == Some(IdleMode::Glance) => IdleMode::Glance,
+            None if current.is_some() && !fields.contains_key("idleMode") => return None,
+            _ => IdleMode::Off,
+        };
+        fields.entry("idleMode").or_insert(json!(legacy));
         let prefs: Self = serde_json::from_value(value).ok()?;
         ((5..=3600).contains(&prefs.interval_seconds) && (1..=365).contains(&prefs.max_age_days))
             .then_some(prefs)
@@ -69,9 +85,9 @@ pub struct ArtMode {
 
 impl ArtMode {
     pub fn open(directory: &Path, connection: Option<&Connection>, demo: bool) -> (Self, Archive) {
-        let prefs = ArtPreferences::parse(settings::load(&directory.join("art-mode.json")))
+        let prefs = ArtPreferences::parse(settings::load(&directory.join("art-mode.json")), None)
             .unwrap_or(ArtPreferences {
-                automatic: false,
+                idle_mode: IdleMode::Off,
                 interval_seconds: 30,
                 max_age_days: 90,
             });
@@ -116,6 +132,7 @@ impl ArtMode {
 
     pub fn snapshot(&self) -> Value {
         let mut value = json!(self.prefs);
+        value["automatic"] = json!(self.prefs.idle_mode == IdleMode::Art);
         value["available"] = json!(self.access.available);
         value["generation"] = json!(self.access.generation);
         value
@@ -371,11 +388,12 @@ pub async fn persist_access(app: App, access: Access) {
 }
 
 pub async fn change(app: App, payload: Value) -> Result<(), ApiError> {
-    let prefs = ArtPreferences::parse(payload).ok_or(
-        "Choose automatic mode, a 5–3600 second interval and 1–365 days of cover history.",
-    )?;
     spawn_blocking(move || {
         let mut archive = app.archive.lock().expect("archive lock");
+        let current = app.model().art_mode.prefs.idle_mode;
+        let prefs = ArtPreferences::parse(payload, Some(current)).ok_or(
+            "Choose an idle mode, a 5–3600 second interval and 1–365 days of cover history.",
+        )?;
         settings::save(&app.directory.join("art-mode.json"), prefs)?;
         archive.prune(prefs.max_age_days);
         archive.publish_stats(&app);
@@ -509,6 +527,7 @@ pub async fn reject_credentials(app: &App, generation: &str) {
             }
             // A concurrent 401 can invalidate an in-flight reauthorization even
             // when access is already denied.
+            model.photos.revoke();
             model.art_mode.deny()
         };
         archive.save_access(&access);

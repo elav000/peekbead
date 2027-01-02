@@ -412,6 +412,7 @@ fn finish_setup(app: &App, task: tokio::task::Id, result: Result<Connection, &'s
     let state = match result {
         Ok((config, devices, pin_path, art_mode)) => {
             model.art_mode = art_mode;
+            model.photos.replace_connection(&app.directory, &config);
             let jellyfin = &mut model.jellyfin;
             jellyfin.connection = Some(Arc::new(config));
             jellyfin.devices = devices;
@@ -462,6 +463,9 @@ pub async fn poll(app: App, demo: bool) {
                     return None;
                 }
                 model.jellyfin.status = result.0;
+                if denied {
+                    model.photos.revoke();
+                }
                 let access = model.art_mode.authorize(result.0);
                 if result.0 == "ready" {
                     model.jellyfin.devices.update(&result.1);

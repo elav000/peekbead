@@ -2525,3 +2525,416 @@ async fn art_library_failed_refresh_keeps_cover_image_401_revokes_and_clear_canc
     task.abort();
     upstream.abort();
 }
+
+async fn photo_state(base: &str) -> Value {
+    snapshot(&mut websocket(base).await, ART_WAIT, |_| true).await
+}
+
+fn photo_options(state: &Value, source: &str, library: &str) -> Value {
+    json!({"slideshow":true,"source":source,"libraryId":library,"secondHand":false,
+        "generation":state["atAGlance"]["generation"]})
+}
+
+async fn photo_get(base: &str, state: &Value, suffix: &str, validate: bool) -> reqwest::Response {
+    let generation = state["atAGlance"]["generation"].as_str().unwrap();
+    let check = if validate { "&validate=1" } else { "" };
+    let result = reqwest::get(format!(
+        "{base}/api/photos{suffix}?generation={generation}{check}"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(result.headers()["cache-control"], "no-store");
+    result
+}
+
+#[tokio::test]
+async fn photos_preferences_migrate_legacy_idle_and_roundtrip_without_jellyfin() {
+    let temp = tempfile::tempdir().unwrap();
+    let old = json!({"automatic":true,"intervalSeconds":180,"maxAgeDays":123});
+    std::fs::write(temp.path().join("art-mode.json"), old.to_string()).unwrap();
+    let (base, task) = kiosk(temp.path(), false).await;
+    let initial = photo_state(&base).await;
+    assert_eq!(initial["artMode"]["idleMode"], "art");
+    assert_eq!(initial["artMode"]["intervalSeconds"], 180);
+    let defaults = &initial["atAGlance"];
+    assert_eq!(defaults["source"], "local");
+    assert_eq!(defaults["slideshow"], false);
+    assert_eq!(defaults["secondHand"], false);
+    assert_eq!(defaults["libraryId"], "");
+    assert!(
+        defaults["folder"]
+            .as_str()
+            .unwrap()
+            .ends_with("Pictures/PeekBead")
+    );
+    let mut explicit = old.clone();
+    explicit["idleMode"] = json!("glance");
+    assert_eq!(command(&base, "art-mode", explicit).await.status(), 200);
+    let unrelated = json!({"automatic":false,"intervalSeconds":120,"maxAgeDays":123});
+    assert_eq!(
+        command(&base, "art-mode", unrelated.clone()).await.status(),
+        200
+    );
+    let local = photo_options(&initial, "local", "");
+    for (key, invalid) in [
+        ("folder", json!("/")),
+        ("source", json!("remote")),
+        ("secondHand", json!(1)),
+        ("libraryId", json!("../private")),
+    ] {
+        let mut bad = local.clone();
+        bad[key] = invalid;
+        assert_eq!(command(&base, "at-a-glance", bad).await.status(), 400);
+    }
+    assert_eq!(
+        command(&base, "at-a-glance", local.clone()).await.status(),
+        200
+    );
+    let enabled = photo_state(&base).await;
+    assert_ne!(enabled["atAGlance"]["generation"], defaults["generation"]);
+    assert_eq!(command(&base, "at-a-glance", local).await.status(), 409);
+    let mut seconds = photo_options(&enabled, "local", "");
+    seconds["secondHand"] = json!(true);
+    assert_eq!(command(&base, "at-a-glance", seconds).await.status(), 200);
+    assert_eq!(
+        photo_state(&base).await["atAGlance"]["generation"],
+        enabled["atAGlance"]["generation"]
+    );
+    task.abort();
+    let (base, task) = kiosk(temp.path(), false).await;
+    let restarted = photo_state(&base).await;
+    assert_eq!(restarted["artMode"]["idleMode"], "glance");
+    assert_eq!(restarted["artMode"]["automatic"], false);
+    assert_eq!(restarted["artMode"]["intervalSeconds"], 120);
+    assert_eq!(restarted["artMode"]["maxAgeDays"], 123);
+    assert_eq!(restarted["atAGlance"]["secondHand"], true);
+    assert_eq!(restarted["atAGlance"]["slideshow"], true);
+    assert_eq!(command(&base, "art-mode", old).await.status(), 200);
+    assert_eq!(photo_state(&base).await["artMode"]["idleMode"], "art");
+    assert_eq!(command(&base, "art-mode", unrelated).await.status(), 200);
+    assert_eq!(photo_state(&base).await["artMode"]["idleMode"], "off");
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn photos_local_only_regular_files_opaque_fitted_no_store_and_source_scoped() {
+    use std::{fs, os::unix::fs::symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let (base, task) = kiosk(temp.path(), false).await;
+    let initial = photo_state(&base).await;
+    assert_eq!(
+        command(&base, "at-a-glance", photo_options(&initial, "local", ""))
+            .await
+            .status(),
+        200
+    );
+    let local = photo_state(&base).await;
+    let folder = temp.path().join("Pictures/PeekBead");
+    assert_eq!(
+        Path::new(local["atAGlance"]["folder"].as_str().unwrap()),
+        folder
+    );
+    let absent = photo_get(&base, &local, "", false).await;
+    assert_eq!(absent.status(), 404);
+    assert!(absent.json::<Value>().await.unwrap()["error"].is_string());
+    fs::create_dir_all(folder.join("nested")).unwrap();
+    let private = temp.path().join("private.png");
+    image::RgbImage::new(600, 300).save(&private).unwrap();
+    symlink(&private, folder.join("link.png")).unwrap();
+    fs::copy(&private, folder.join("nested/hidden.jpg")).unwrap();
+    fs::copy(&private, folder.join("other.gif")).unwrap();
+    assert_eq!(
+        photo_get(&base, &local, "", false)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!([])
+    );
+    let file = folder.join("holiday.PNG");
+    fs::copy(&private, &file).unwrap();
+    let ids: Vec<String> = photo_get(&base, &local, "", false)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 1);
+    assert!(!ids[0].contains("holiday"));
+    let path = format!("/{}", ids[0]);
+    let image = photo_get(&base, &local, &path, false).await;
+    assert_eq!(image.headers()["content-type"], "image/jpeg");
+    let decoded = image::load_from_memory(&image.bytes().await.unwrap()).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (218, 109));
+    assert_eq!(
+        photo_get(&base, &local, "/holiday.PNG", false)
+            .await
+            .status(),
+        404
+    );
+    fs::File::create(&file)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    assert_eq!(photo_get(&base, &local, &path, false).await.status(), 422);
+    fs::write(&file, b"broken").unwrap();
+    assert_eq!(photo_get(&base, &local, &path, false).await.status(), 422);
+    fs::remove_file(&file).unwrap();
+    symlink(&private, &file).unwrap();
+    assert_eq!(photo_get(&base, &local, &path, false).await.status(), 404);
+    fs::rename(&folder, temp.path().join("moved")).unwrap();
+    symlink(temp.path(), &folder).unwrap();
+    assert_eq!(photo_get(&base, &local, "", false).await.status(), 404);
+    let url = format!(
+        "{base}/api/photos?generation={}",
+        local["atAGlance"]["generation"].as_str().unwrap()
+    );
+    assert_eq!(
+        reqwest::Client::new()
+            .get(url)
+            .header("origin", "https://example.org")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        command(&base, "at-a-glance", photo_options(&local, "covers", ""))
+            .await
+            .status(),
+        200
+    );
+    let covers = photo_state(&base).await;
+    assert_eq!(photo_get(&base, &local, &path, false).await.status(), 409);
+    assert_eq!(photo_get(&base, &covers, &path, false).await.status(), 404);
+    task.abort();
+}
+
+const PHOTO_LIBRARY: &str = "11111111111111111111111111111111";
+const PHOTO: &str = "22222222222222222222222222222222";
+const OTHER_PHOTO: &str = "33333333333333333333333333333333";
+
+#[derive(Default)]
+struct PhotoServer {
+    hidden: AtomicBool,
+    denied: AtomicBool,
+    removed: AtomicBool,
+    images: AtomicUsize,
+    delay: AtomicBool,
+    started: Notify,
+    release: Notify,
+}
+
+async fn photo_server(temp: &Path) -> (Arc<PhotoServer>, String, JoinHandle<()>) {
+    let upstream = listener().await;
+    let url = format!("http://{}", upstream.local_addr().unwrap());
+    let fake = Arc::new(PhotoServer::default());
+    let server = Router::new()
+        .route("/UserViews", get(|State(fake):State<Arc<PhotoServer>>, headers:HeaderMap, Query(q):Query<Value>| async move {
+            assert!(headers["authorization"].to_str().unwrap().contains("test-token"));
+            assert_eq!(q["userId"],"listener");
+            if fake.denied.load(Ordering::Relaxed) { return Err(StatusCode::UNAUTHORIZED); }
+            let mut items = vec![json!({"Id":OTHER_PHOTO,"Name":"Audio","CollectionType":"music"})];
+            if !fake.hidden.load(Ordering::Relaxed) {
+                items.push(json!({"Id":PHOTO_LIBRARY,"Name":"Home","CollectionType":"homevideos"}));
+            }
+            Ok(Json(json!({"Items":items})))
+        }))
+        .route("/Items",get(|State(fake):State<Arc<PhotoServer>>,Query(q):Query<Value>| async move {
+            if q["includeItemTypes"] != "Photo" { return Json(page(vec![],0)); }
+            assert_eq!(q["parentId"],PHOTO_LIBRARY);
+            assert_eq!(q["userId"],"listener");
+            assert_eq!(q["recursive"],"true");
+            let (id,total) = if let Some(id) = q["ids"].as_str() {
+                if fake.removed.load(Ordering::Relaxed) { return Json(page(vec![],0)); }
+                (id,1)
+            } else if q["startIndex"] == "0" { (PHOTO,2) } else { assert_eq!(q["startIndex"],"1"); (OTHER_PHOTO,2) };
+            Json(page(vec![json!({"Id":id,"Type":"Photo"})],total))
+        }))
+        .route("/Items/{id}/Images/Primary", get(|State(fake):State<Arc<PhotoServer>>,Query(q):Query<Value>| async move {
+            assert_eq!(q["maxWidth"],"218");
+            assert_eq!(q["maxHeight"],"324");
+            fake.images.fetch_add(1,Ordering::Relaxed);
+            if fake.delay.swap(false,Ordering::Relaxed) { fake.started.notify_one(); fake.release.notified().await; }
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(100,400).write_to(&mut png,image::ImageFormat::Png).unwrap();
+            ([("content-type","image/png")],png.into_inner())
+        }))
+        .route("/QuickConnect/Initiate", post(|| async { Json(json!({"Secret":"secret","Code":"123456"})) }))
+        .route("/QuickConnect/Connect", get(|| async { Json(json!({"Authenticated":true})) }))
+        .route("/Users/AuthenticateWithQuickConnect", post(|| async {
+            Json(json!({"AccessToken":"new-token", "User":{"Id":"other", "Policy":{"IsAdministrator":false}}}))
+        }))
+        .with_state(fake.clone());
+    let task = tokio::spawn(async move { axum::serve(upstream, server).await.unwrap() });
+    std::fs::write(
+        temp.join("connection.json"),
+        json!({"url":url,"device_id":"peekbead","token":"test-token","user_id":"listener"})
+            .to_string(),
+    )
+    .unwrap();
+    (fake, url, task)
+}
+
+#[tokio::test]
+async fn photos_jellyfin_pages_validate_item_and_library_before_serving() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = photo_server(temp.path()).await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let initial = photo_state(&base).await;
+    assert_eq!(
+        photo_get(&base, &initial, "/libraries", false)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!([{"id":PHOTO_LIBRARY,"name":"Home"}])
+    );
+    assert_eq!(
+        command(
+            &base,
+            "at-a-glance",
+            photo_options(&initial, "jellyfin", OTHER_PHOTO)
+        )
+        .await
+        .status(),
+        403
+    );
+    assert_eq!(
+        command(
+            &base,
+            "at-a-glance",
+            photo_options(&initial, "jellyfin", PHOTO_LIBRARY)
+        )
+        .await
+        .status(),
+        200
+    );
+    task.abort();
+    let (base, task) = kiosk(temp.path(), false).await;
+    let active = photo_state(&base).await;
+    assert_eq!(active["atAGlance"]["libraryId"], PHOTO_LIBRARY);
+    let ids: Vec<String> = photo_get(&base, &active, "", false)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    assert!(!ids.contains(&PHOTO.to_owned()));
+    assert_eq!(fake.images.load(Ordering::Relaxed), 0);
+    let path = format!("/{}", ids[1]);
+    let response = photo_get(&base, &active, &path, false).await;
+    let image = image::load_from_memory(&response.bytes().await.unwrap()).unwrap();
+    assert_eq!((image.width(), image.height()), (81, 324));
+    assert_eq!(photo_get(&base, &active, &path, true).await.status(), 204);
+    assert_eq!(fake.images.load(Ordering::Relaxed), 1);
+    fake.removed.store(true, Ordering::Relaxed);
+    assert_eq!(photo_get(&base, &active, &path, true).await.status(), 404);
+    fake.removed.store(false, Ordering::Relaxed);
+    assert_eq!(photo_get(&base, &active, &path, false).await.status(), 409);
+    let active = photo_state(&base).await;
+    let ids: Vec<String> = photo_get(&base, &active, "", false)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let path = format!("/{}", ids[0]);
+    fake.delay.store(true, Ordering::Relaxed);
+    let pending = photo_get(&base, &active, &path, false);
+    tokio::pin!(pending);
+    tokio::select! {
+        _ = &mut pending => panic!("expected pending image"),
+        started = timeout(ART_WAIT, fake.started.notified()) => started.unwrap(),
+    }
+    fake.hidden.store(true, Ordering::Relaxed);
+    assert_eq!(photo_get(&base, &active, &path, true).await.status(), 403);
+    fake.release.notify_one();
+    assert_eq!(pending.await.status(), 409);
+    let active = photo_state(&base).await;
+    assert_eq!(photo_get(&base, &active, "", false).await.status(), 403);
+    fake.hidden.store(false, Ordering::Relaxed);
+    assert_eq!(photo_get(&base, &active, "", false).await.status(), 200);
+    fake.denied.store(true, Ordering::Relaxed);
+    assert_eq!(
+        photo_get(&base, &active, "/libraries", false)
+            .await
+            .status(),
+        401
+    );
+    let denied = photo_state(&base).await;
+    assert_ne!(
+        denied["atAGlance"]["generation"],
+        active["atAGlance"]["generation"]
+    );
+    assert_eq!(denied["artMode"]["available"], false);
+    assert_eq!(fake.images.load(Ordering::Relaxed), 2);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn photos_replacement_forgets_library_and_rejects_inflight_image_and_stale_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, url, upstream) = photo_server(temp.path()).await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let initial = photo_state(&base).await;
+    assert_eq!(
+        command(
+            &base,
+            "at-a-glance",
+            photo_options(&initial, "jellyfin", PHOTO_LIBRARY)
+        )
+        .await
+        .status(),
+        200
+    );
+    let active = photo_state(&base).await;
+    let ids: Vec<String> = photo_get(&base, &active, "", false)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let path = format!("/{}", ids[0]);
+    fake.delay.store(true, Ordering::Relaxed);
+    let image = photo_get(&base, &active, &path, false);
+    tokio::pin!(image);
+    tokio::select! {
+        _ = &mut image => panic!("expected pending image"),
+        started = timeout(ART_WAIT, fake.started.notified()) => started.unwrap(),
+    }
+    let mut ws = websocket(&base).await;
+    assert_eq!(
+        command(&base, "setup", json!({"action":"start","url":url}))
+            .await
+            .status(),
+        200
+    );
+    let changed = snapshot(&mut ws, Duration::from_secs(5), |s| {
+        s["setup"]["state"] == "done"
+    })
+    .await;
+    assert_eq!(changed["atAGlance"]["libraryId"], "");
+    assert_ne!(
+        changed["atAGlance"]["generation"],
+        active["atAGlance"]["generation"]
+    );
+    fake.release.notify_one();
+    assert_eq!(image.await.status(), 409);
+    assert_eq!(
+        command(
+            &base,
+            "at-a-glance",
+            photo_options(&active, "jellyfin", PHOTO_LIBRARY)
+        )
+        .await
+        .status(),
+        409
+    );
+    task.abort();
+    let (base, task) = kiosk(temp.path(), false).await;
+    assert_eq!(photo_state(&base).await["atAGlance"]["libraryId"], "");
+    task.abort();
+    upstream.abort();
+}

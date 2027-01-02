@@ -130,7 +130,12 @@ impl Connection {
         )
     }
 
-    fn request(&self, client: &Client, method: reqwest::Method, path: &str) -> RequestBuilder {
+    pub(crate) fn request(
+        &self,
+        client: &Client,
+        method: reqwest::Method,
+        path: &str,
+    ) -> RequestBuilder {
         request(
             client,
             method,

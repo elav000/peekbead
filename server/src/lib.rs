@@ -5,6 +5,7 @@ mod brightness;
 mod glance;
 mod jellyfin;
 mod jellyfin_screen;
+mod photos;
 mod playback;
 mod services;
 mod settings;
@@ -137,6 +138,7 @@ struct Model {
     appearance: Value,
     brightness: Option<brightness::Brightness>,
     art_mode: art_mode::ArtMode,
+    photos: photos::Photos,
     jellyfin: jellyfin_screen::Jellyfin,
     glance: glance::Glance,
     services: services::Services,
@@ -152,6 +154,7 @@ impl Model {
                 demo,
                 appearance: appearance(&directory.join("appearance.json")),
                 brightness: None,
+                photos: photos::Photos::open(directory, jellyfin.connection.as_deref(), demo),
                 jellyfin,
                 art_mode,
                 glance: glance::Glance::new(&directory.join("clock-weather.json")),
@@ -176,6 +179,7 @@ impl Model {
         value["titleScroll"] = self.appearance["titleScroll"].clone();
         value["playbackLayout"] = self.appearance["layout"].clone();
         value["artMode"] = self.art_mode.snapshot();
+        value["atAGlance"] = self.photos.snapshot();
         value["artLibrary"] = self.art_mode.library_snapshot();
         value["brightness"] = self
             .brightness
@@ -219,6 +223,7 @@ struct Display {
     model: Mutex<Model>,
     archive: Mutex<art_mode::Archive>,
     foreground: watch::Sender<usize>,
+    photo_decode: Arc<tokio::sync::Semaphore>,
     directory: PathBuf,
     client: reqwest::Client,
     updated: watch::Sender<u64>,
@@ -241,6 +246,7 @@ impl Display {
             model: Mutex::new(model),
             archive: Mutex::new(archive),
             foreground: watch::channel(0).0,
+            photo_decode: Arc::new(tokio::sync::Semaphore::new(1)),
             directory,
             client,
             updated: watch::channel(0).0,
@@ -386,6 +392,7 @@ async fn commands(
                 | "jellyfin-updates"
                 | "services"
                 | "art-mode"
+                | "at-a-glance"
                 | "art-library"
                 | "brightness"
                 | "art-search"
@@ -431,6 +438,7 @@ async fn run_command(app: &App, command: &str, payload: &Value) -> ApiResult {
             return Ok(result);
         }
         "art-mode" => art_mode::change(app.clone(), payload.clone()).await?,
+        "at-a-glance" => photos::change(app, payload).await?,
         "brightness" => {
             brightness::change(app, payload.clone()).await?;
             return Ok(json!({"ok": true}));
@@ -520,6 +528,9 @@ fn router(app: App) -> Router {
         )
         .route("/api/{command}", post(commands))
         .route("/api/artwork/{key}", get(artwork))
+        .route("/api/photos/libraries", get(photos::libraries))
+        .route("/api/photos", get(photos::list))
+        .route("/api/photos/{id}", get(photos::photo))
         .route("/api/art-mode/covers", get(art_mode::covers))
         .route("/api/art-mode/covers/{id}", get(art_mode::cover))
         .route(
