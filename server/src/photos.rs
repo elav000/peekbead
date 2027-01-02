@@ -319,27 +319,24 @@ pub async fn list(
     };
     spawn_blocking(move || {
         let _permit = permit;
-        let items = match remote_items {
-            Some(items) => items,
-            None => local::list(&folder)?,
-        };
-        let mut entries = HashMap::with_capacity(items.len());
-        for photo in items {
-            let key = match &photo {
-                Photo::Local(name) => name.as_encoded_bytes(),
-                Photo::Jellyfin(id) => id.as_bytes(),
-            };
-            let id = format!(
-                "{:x}",
-                Sha256::new()
-                    .chain_update(&generation)
-                    .chain_update(key)
-                    .finalize()
-            );
-            if entries.insert(id, photo).is_some() {
-                return Err(OFFLINE);
+        let entries = if let Some(items) = remote_items {
+            let mut entries = HashMap::with_capacity(items.len());
+            for item in items {
+                let id = format!(
+                    "{:x}",
+                    Sha256::new()
+                        .chain_update(&generation)
+                        .chain_update(&item)
+                        .finalize()
+                );
+                if entries.insert(id, Photo::Jellyfin(item)).is_some() {
+                    return Err(OFFLINE);
+                }
             }
-        }
+            entries
+        } else {
+            local::list(&folder, &generation)?
+        };
         let removed = options.source == Source::Jellyfin
             && previous.keys().any(|id| !entries.contains_key(id));
         if removed {
@@ -411,7 +408,7 @@ pub async fn photo(
                 if validate {
                     return Ok(StatusCode::NO_CONTENT.into_response());
                 }
-                Input::Download(remote.image(&item).await?)
+                Input::Download(remote.image(&library, &item).await?)
             }
         };
         spawn_blocking(move || {
@@ -505,9 +502,9 @@ mod local {
             .map_err(|_| FOLDER)
     }
 
-    pub fn list(folder: &Path) -> Result<Vec<Photo>> {
+    pub fn list(folder: &Path, generation: &str) -> Result<HashMap<String, Photo>> {
         let directory = directory(folder)?;
-        let mut files = Vec::new();
+        let mut files = HashMap::new();
         for entry in Dir::read_from(&directory).map_err(|_| FOLDER)? {
             let entry = entry.map_err(|_| FOLDER)?;
             let name = entry.file_name();
@@ -519,10 +516,21 @@ mod local {
             }) {
                 continue;
             }
-            if statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
+            if let Ok(stat) = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)
+                && FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
             {
-                files.push(Photo::Local(filename));
+                // A replacement or in-place repair must invalidate both held and broken IDs.
+                let revision = Sha256::new()
+                    .chain_update(generation)
+                    .chain_update(stat.st_ino.to_le_bytes())
+                    .chain_update(stat.st_size.to_le_bytes())
+                    .chain_update(stat.st_mtime.to_le_bytes())
+                    .chain_update(stat.st_mtime_nsec.to_le_bytes())
+                    .chain_update(stat.st_ctime.to_le_bytes())
+                    .chain_update(stat.st_ctime_nsec.to_le_bytes())
+                    .chain_update(name.to_bytes())
+                    .finalize();
+                files.insert(format!("{revision:x}"), Photo::Local(filename));
                 if files.len() > MAX_PHOTOS {
                     return Err(TOO_MANY);
                 }
@@ -560,7 +568,7 @@ mod local {
 #[cfg(not(unix))]
 mod local {
     use super::*;
-    pub fn list(_: &Path) -> Result<Vec<Photo>> {
+    pub fn list(_: &Path, _: &str) -> Result<HashMap<String, Photo>> {
         Err(FOLDER)
     }
     pub fn read(_: &Path, _: &OsString, _: bool) -> Result<Vec<u8>> {
@@ -675,7 +683,7 @@ impl<'a> Remote<'a> {
         ])
     }
 
-    async fn list(&self, library: &str) -> Result<Vec<Photo>> {
+    async fn list(&self, library: &str) -> Result<Vec<String>> {
         self.authorize(library).await?;
         let mut photos = Vec::new();
         loop {
@@ -707,7 +715,7 @@ impl<'a> Remote<'a> {
                 if item["Type"] != "Photo" {
                     return Err(OFFLINE);
                 }
-                photos.push(Photo::Jellyfin(playback::id(&item["Id"]).ok_or(OFFLINE)?));
+                photos.push(playback::id(&item["Id"]).ok_or(OFFLINE)?);
             }
             if photos.len() as u64 == total {
                 return Ok(photos);
@@ -732,12 +740,19 @@ impl<'a> Remote<'a> {
         Ok(())
     }
 
-    async fn image(&self, item: &str) -> Result<Vec<u8>> {
+    async fn image(&self, library: &str, item: &str) -> Result<Vec<u8>> {
         let request = self
             .get(&format!("Items/{item}/Images/Primary"))
             .header(header::ACCEPT, "image/*")
             .query(&[("maxWidth", "218"), ("maxHeight", "324")]);
-        Self::bytes(request, CORRUPT).await
+        match Self::bytes(request, CORRUPT).await {
+            Err(ApiError(StatusCode::NOT_FOUND, _)) => {
+                // The item may still be authorized but lack a primary image.
+                self.check_item(library, item).await?;
+                Err(CORRUPT)
+            }
+            result => result,
+        }
     }
 }
 

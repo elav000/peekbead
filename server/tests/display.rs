@@ -2719,12 +2719,79 @@ async fn photos_local_only_regular_files_opaque_fitted_no_store_and_source_scope
     task.abort();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn photos_local_replacement_and_repair_change_only_the_revised_id() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let (base, task) = kiosk(temp.path(), false).await;
+    let state = photo_state(&base).await;
+    let folder = temp.path().join("Pictures/PeekBead");
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("holiday.png");
+    image::RgbImage::new(32, 16).save(&file).unwrap();
+    let list = || async {
+        photo_get(&base, &state, "", false)
+            .await
+            .json::<Vec<String>>()
+            .await
+            .unwrap()
+    };
+    let original = list().await;
+    assert_eq!(original.len(), 1);
+    assert_eq!(list().await, original);
+    let replacement = temp.path().join("new.png");
+    image::RgbImage::new(16, 32).save(&replacement).unwrap();
+    fs::rename(&replacement, &file).unwrap();
+    let replaced = list().await;
+    assert_ne!(replaced, original);
+    assert_eq!(
+        photo_get(&base, &state, &format!("/{}", original[0]), false)
+            .await
+            .status(),
+        404
+    );
+    let bytes = photo_get(&base, &state, &format!("/{}", replaced[0]), false)
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 16);
+    let broken = folder.join("broken.png");
+    fs::write(&broken, b"broken").unwrap();
+    let damaged = list().await;
+    let bad = damaged.iter().find(|id| !replaced.contains(id)).unwrap();
+    assert_eq!(
+        photo_get(&base, &state, &format!("/{bad}"), false)
+            .await
+            .status(),
+        422
+    );
+    image::RgbImage::new(2, 2).save(&broken).unwrap();
+    let repaired = list().await;
+    assert_eq!(repaired.len(), 2);
+    assert!(repaired.contains(&replaced[0]));
+    assert!(!repaired.contains(bad));
+    let fixed = repaired.iter().find(|id| !replaced.contains(id)).unwrap();
+    assert_eq!(
+        photo_get(&base, &state, &format!("/{fixed}"), false)
+            .await
+            .status(),
+        200
+    );
+    task.abort();
+}
+
 const PHOTO_LIBRARY: &str = "11111111111111111111111111111111";
 const PHOTO: &str = "22222222222222222222222222222222";
 const OTHER_PHOTO: &str = "33333333333333333333333333333333";
 
 #[derive(Default)]
 struct PhotoServer {
+    pages: AtomicUsize,
+    checks: AtomicUsize,
+    missing_primary: AtomicBool,
+    delay_page: AtomicBool,
     single: AtomicBool,
     hidden: AtomicBool,
     denied: AtomicBool,
@@ -2755,6 +2822,15 @@ async fn photo_server(temp: &Path) -> (Arc<PhotoServer>, String, JoinHandle<()>)
             assert_eq!(q["parentId"],PHOTO_LIBRARY);
             assert_eq!(q["userId"],"listener");
             assert_eq!(q["recursive"],"true");
+            if q["ids"].is_string() {
+                fake.checks.fetch_add(1, Ordering::Relaxed);
+            } else {
+                fake.pages.fetch_add(1, Ordering::Relaxed);
+                if q["startIndex"] == "1" && fake.delay_page.swap(false, Ordering::Relaxed) {
+                    fake.started.notify_one();
+                    fake.release.notified().await;
+                }
+            }
             if fake.removed.load(Ordering::Relaxed) { return Json(page(vec![],0)); }
             let (id,total) = if let Some(id) = q["ids"].as_str() {
                 (id,1)
@@ -2762,14 +2838,15 @@ async fn photo_server(temp: &Path) -> (Arc<PhotoServer>, String, JoinHandle<()>)
             else if q["startIndex"] == "0" { (PHOTO,2) } else { assert_eq!(q["startIndex"],"1"); (OTHER_PHOTO,2) };
             Json(page(vec![json!({"Id":id,"Type":"Photo"})],total))
         }))
-        .route("/Items/{id}/Images/Primary", get(|State(fake):State<Arc<PhotoServer>>,Query(q):Query<Value>| async move {
+        .route("/Items/{id}/Images/Primary", get(|State(fake):State<Arc<PhotoServer>>,axum::extract::Path(id):axum::extract::Path<String>,Query(q):Query<Value>| async move {
             assert_eq!(q["maxWidth"],"218");
             assert_eq!(q["maxHeight"],"324");
             fake.images.fetch_add(1,Ordering::Relaxed);
             if fake.delay.swap(false,Ordering::Relaxed) { fake.started.notify_one(); fake.release.notified().await; }
+            if id == OTHER_PHOTO && fake.missing_primary.load(Ordering::Relaxed) { return Err(StatusCode::NOT_FOUND); }
             let mut png = std::io::Cursor::new(Vec::new());
             image::RgbImage::new(100,400).write_to(&mut png,image::ImageFormat::Png).unwrap();
-            ([("content-type","image/png")],png.into_inner())
+            Ok(([("content-type","image/png")],png.into_inner()))
         }))
         .route("/QuickConnect/Initiate", post(|| async { Json(json!({"Secret":"secret","Code":"123456"})) }))
         .route("/QuickConnect/Connect", get(|| async { Json(json!({"Authenticated":true})) }))
@@ -2785,6 +2862,53 @@ async fn photo_server(temp: &Path) -> (Arc<PhotoServer>, String, JoinHandle<()>)
     )
     .unwrap();
     (fake, url, task)
+}
+
+#[tokio::test]
+async fn photos_jellyfin_missing_primary_rechecks_before_skipping_or_revoking() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = photo_server(temp.path()).await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let initial = photo_state(&base).await;
+    let options = photo_options(&initial, "jellyfin", PHOTO_LIBRARY);
+    assert_eq!(command(&base, "at-a-glance", options).await.status(), 200);
+    let active = photo_state(&base).await;
+    let ids = photo_get(&base, &active, "", false)
+        .await
+        .json::<Vec<String>>()
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 2);
+    fake.missing_primary.store(true, Ordering::Relaxed);
+    let mut missing = None;
+    let mut good = None;
+    for id in ids {
+        let path = format!("/{id}");
+        match photo_get(&base, &active, &path, false).await.status() {
+            StatusCode::OK => good = Some(path),
+            StatusCode::UNPROCESSABLE_ENTITY => missing = Some(path),
+            status => panic!("unexpected primary status {status}"),
+        }
+    }
+    let good = good.unwrap();
+    let missing = missing.unwrap();
+    assert_eq!(fake.checks.load(Ordering::Relaxed), 3);
+    assert_eq!(photo_get(&base, &active, &good, true).await.status(), 204);
+    assert_eq!(fake.pages.load(Ordering::Relaxed), 2);
+    // A removal between the first membership check and the 404 must still revoke.
+    fake.delay.store(true, Ordering::Relaxed);
+    let pending = photo_get(&base, &active, &missing, false);
+    tokio::pin!(pending);
+    tokio::select! {
+        _ = &mut pending => panic!("expected pending image"),
+        started = timeout(ART_WAIT, fake.started.notified()) => started.unwrap(),
+    }
+    fake.removed.store(true, Ordering::Relaxed);
+    fake.release.notify_one();
+    assert_eq!(pending.await.status(), 404);
+    assert_eq!(photo_get(&base, &active, &good, true).await.status(), 409);
+    task.abort();
+    upstream.abort();
 }
 
 #[tokio::test]
@@ -2840,6 +2964,21 @@ async fn photos_jellyfin_pages_validate_item_and_library_before_serving() {
     assert_eq!((image.width(), image.height()), (81, 324));
     assert_eq!(photo_get(&base, &active, &path, true).await.status(), 204);
     assert_eq!(fake.images.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.pages.load(Ordering::Relaxed), 2);
+    fake.delay_page.store(true, Ordering::Relaxed);
+    let listing = photo_get(&base, &active, "", false);
+    tokio::pin!(listing);
+    tokio::select! {
+        _ = &mut listing => panic!("expected delayed second page"),
+        started = timeout(ART_WAIT, fake.started.notified()) => started.unwrap(),
+    }
+    let check = timeout(ART_WAIT, photo_get(&base, &active, &path, true))
+        .await
+        .unwrap();
+    assert_eq!(check.status(), 204);
+    assert_eq!(fake.pages.load(Ordering::Relaxed), 4);
+    fake.release.notify_one();
+    assert_eq!(listing.await.status(), 200);
     fake.removed.store(true, Ordering::Relaxed);
     assert_eq!(photo_get(&base, &active, &path, true).await.status(), 404);
     fake.removed.store(false, Ordering::Relaxed);
