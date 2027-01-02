@@ -1,4 +1,8 @@
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
 
 use slint::{ComponentHandle, ModelRc, VecModel, platform::WindowEvent};
 use tokio::sync::watch;
@@ -24,15 +28,22 @@ fn picker(panel: &str) -> bool {
     matches!(panel, "art" | "albums" | "art-search" | "art-results")
 }
 
+#[derive(Clone, Copy)]
+struct AccessStart {
+    monotonic: Duration,
+    wall: SystemTime,
+}
+
 pub struct Controller {
     frame: Frame,
     settings: Settings,
     glance: at_a_glance::Settings,
     issue: String,
     now: Duration,
-    requested_at: Duration,
+    wall_time: fn() -> SystemTime,
+    requested_at: AccessStart,
     pending_photo: Option<slint::Image>,
-    access_until: Option<Duration>,
+    authorized_at: Option<AccessStart>,
     expiry: slint::Timer,
     controller: std::rc::Weak<RefCell<Self>>,
     renew_after: Duration,
@@ -56,9 +67,13 @@ impl Controller {
                 glance: Default::default(),
                 issue: String::new(),
                 now: Duration::ZERO,
-                requested_at: Duration::ZERO,
+                wall_time: SystemTime::now,
+                requested_at: AccessStart {
+                    monotonic: Duration::ZERO,
+                    wall: SystemTime::UNIX_EPOCH,
+                },
                 pending_photo: None,
-                access_until: None,
+                authorized_at: None,
                 renew_after: Duration::ZERO,
                 connected: false,
                 selected: None,
@@ -145,7 +160,7 @@ impl Controller {
         self.frame.clear_slides(self.now);
         self.pending_photo = None;
         self.expiry.stop();
-        self.access_until = None;
+        self.authorized_at = None;
         self.renew_after = Duration::ZERO;
         let glance = window.global::<GlanceView>();
         glance.set_compact(false);
@@ -384,31 +399,49 @@ impl Controller {
         }
     }
 
-    fn authorize(&mut self, window: &NowPlaying) {
-        // Measure from the request, never response arrival or local wall time. The
-        // one-shot also fires when rotation or the subscription is stalled.
-        let end = self.requested_at + PHOTO_ACCESS;
-        self.access_until = Some(end);
+    fn remaining(&self, start: AccessStart) -> Duration {
+        // Linux's monotonic clock stops during suspend; wall time can roll back.
+        // Neither clock may extend access beyond five minutes from the request.
+        let elapsed = self.now.saturating_sub(start.monotonic);
+        let wall = (self.wall_time)()
+            .duration_since(start.wall)
+            .unwrap_or_default();
+        PHOTO_ACCESS.saturating_sub(elapsed.max(wall))
+    }
+
+    fn authorize(&mut self, window: &NowPlaying) -> bool {
+        let remaining = self.remaining(self.requested_at);
+        if remaining.is_zero() {
+            self.expire(window);
+            return false;
+        }
+        self.authorized_at = Some(self.requested_at);
         self.renew_after = Duration::ZERO;
         let state = self.controller.clone();
         let weak = window.as_weak();
-        self.expiry.start(
-            slint::TimerMode::SingleShot,
-            end.saturating_sub(self.now),
-            move || {
+        let end = self.now + remaining;
+        self.expiry
+            .start(slint::TimerMode::SingleShot, remaining, move || {
                 if let (Some(state), Some(window)) = (state.upgrade(), weak.upgrade()) {
                     let mut state = state.borrow_mut();
                     state.now = end;
-                    state.expired(&window, end);
+                    state.expire(&window);
                 }
-            },
-        );
+            });
+        true
     }
 
-    fn expired(&mut self, window: &NowPlaying, now: Duration) -> bool {
-        if self.access_until.is_some_and(|end| now >= end) {
-            self.clear_slides(window);
-            self.issue = EXPIRED.into();
+    fn expire(&mut self, window: &NowPlaying) {
+        self.clear_slides(window);
+        self.issue = EXPIRED.into();
+    }
+
+    fn expired(&mut self, window: &NowPlaying) -> bool {
+        if self
+            .authorized_at
+            .is_some_and(|start| self.remaining(start).is_zero())
+        {
+            self.expire(window);
             return true;
         }
         false
@@ -416,7 +449,7 @@ impl Controller {
 
     pub fn tick(&mut self, window: &NowPlaying, now: Duration) {
         self.now = now;
-        if self.expired(window, now) {
+        if self.expired(window) {
             return;
         }
         let dashboard = window.global::<Dashboard>();
@@ -453,17 +486,24 @@ impl Controller {
             }
             return;
         }
-        if self.jobs.borrow().is_some() || self.frame.pinned() {
-            return;
-        }
-        if let Some(end) = self.access_until
-            && now + Duration::from_secs(60) >= end
+        // A slow cycle listing must not block renewal. Replacing its job cancels
+        // the request; the next tick after renewal resumes the overdue rotation.
+        if let Some(start) = self.authorized_at
+            && self.remaining(start) <= Duration::from_secs(60)
             && now >= self.renew_after
+            && self
+                .jobs
+                .borrow()
+                .as_ref()
+                .is_none_or(|job| matches!(job.request, ArtRequest::Manifest))
         {
             self.start(
                 window,
                 ArtRequest::Validate(self.frame.current().unwrap().into()),
             );
+            return;
+        }
+        if self.jobs.borrow().is_some() || self.frame.pinned() {
             return;
         }
         let rotating = if glance {
@@ -474,7 +514,11 @@ impl Controller {
         if rotating {
             let elapsed = now.saturating_sub(self.frame.shown_at);
             if elapsed >= Duration::from_secs(self.settings.interval_seconds.max(5)) {
-                self.start(window, ArtRequest::Manifest);
+                if glance && self.glance.source == "jellyfin" && !self.frame.exhausted(&self.ids) {
+                    self.advance(window, true, now);
+                } else {
+                    self.start(window, ArtRequest::Manifest);
+                }
             } else if self.frame.needs_preload && elapsed >= FADE {
                 // Reuse the outgoing layer only once the two-second fade has finished.
                 self.frame.needs_preload = false;
@@ -510,7 +554,10 @@ impl Controller {
         } else {
             Media::Fullscreen
         };
-        self.requested_at = self.now;
+        self.requested_at = AccessStart {
+            monotonic: self.now,
+            wall: (self.wall_time)(),
+        };
         self.serial += 1;
         self.jobs.send_replace(Some(ArtJob {
             serial: self.serial,
@@ -603,6 +650,16 @@ impl Controller {
         }
     }
 
+    fn advance(&mut self, window: &NowPlaying, private: bool, now: Duration) {
+        if private && let Some(id) = self.frame.preloaded.clone() {
+            self.start(window, ArtRequest::Validate(id));
+        } else if let Some(id) = self.frame.preloaded.take() {
+            self.show(window, id, now);
+        } else {
+            self.draw(window, false, now);
+        }
+    }
+
     fn draw(&mut self, window: &NowPlaying, preload: bool, now: Duration) {
         // Drop faded-out or evicted pixels before decoding another full cover.
         self.stage(window, ArtLayer::default());
@@ -649,16 +706,13 @@ impl Controller {
     fn show(&mut self, window: &NowPlaying, id: String, now: Duration) {
         let art = window.global::<Art>();
         let view = window.global::<GlanceView>();
-        let cut = self.access_until.is_some_and(|end| end <= now + FADE);
+        let cut = self
+            .authorized_at
+            .is_some_and(|start| self.remaining(start) <= FADE);
         if view.get_active() {
             self.issue.clear();
-            if self.glance.source == "jellyfin" {
-                if self.requested_at + PHOTO_ACCESS <= now {
-                    self.clear_slides(window);
-                    self.issue = EXPIRED.into();
-                    return;
-                }
-                self.authorize(window);
+            if self.glance.source == "jellyfin" && !self.authorize(window) {
+                return;
             }
             view.set_compact(true);
         }
@@ -692,7 +746,7 @@ impl Controller {
         now: Duration,
     ) {
         self.now = now;
-        if self.expired(window, now) {
+        if self.expired(window) {
             return;
         }
         let Some(job) = self.jobs.borrow().clone() else {
@@ -805,13 +859,7 @@ impl Controller {
                     self.pending_photo = None;
                 }
                 self.ids = ids;
-                if private && let Some(id) = self.frame.preloaded.clone() {
-                    self.start(window, ArtRequest::Validate(id));
-                } else if let Some(id) = self.frame.preloaded.take() {
-                    self.show(window, id, now);
-                } else {
-                    self.draw(window, false, now);
-                }
+                self.advance(window, private, now);
             }
             Ok(ArtReply::Slide {
                 id,
@@ -1030,6 +1078,50 @@ mod art_mode_native {
         assert_eq!(dashboard.get_panel(), "art");
         assert_eq!(art.get_albums().row_count(), 0);
         assert!(!art.get_active());
+    }
+
+    #[test]
+    fn glance_suspension_expires_displayed_and_inflight_photos_without_monotonic_progress() {
+        let app = touchscreen();
+        let (tx, jobs) = watch::channel(None);
+        let controller = Controller::install(&app, tx);
+        let now = Duration::ZERO;
+        let mut data = snapshot("paused", "a");
+        data.at_a_glance = serde_json::from_value(json!({
+            "slideshow":true,"source":"jellyfin","generation":"photos","libraryId":"album"
+        }))
+        .unwrap();
+        controller.borrow_mut().sync(&app, &data, now);
+        let receive = |reply| {
+            let serial = jobs.borrow().as_ref().unwrap().serial;
+            controller
+                .borrow_mut()
+                .receive(&app, serial, Ok(reply), now);
+        };
+        let view = app.global::<GlanceView>();
+        for pending in [false, true] {
+            controller.borrow_mut().wall_time = SystemTime::now;
+            app.global::<Art>()
+                .invoke_request("glance".into(), "".into());
+            receive(ArtReply::Manifest(vec!["one".into()]));
+            if !pending {
+                receive(slide("one", false, false));
+                assert!(view.get_compact());
+                controller.borrow_mut().offline(&app);
+            }
+            controller.borrow_mut().wall_time = || SystemTime::now() + Duration::from_secs(600);
+            if pending {
+                receive(slide("one", false, false));
+            } else {
+                controller.borrow_mut().tick(&app, now);
+            }
+            assert!(!view.get_compact());
+            assert_eq!(view.get_first().size().width, 0);
+            assert_eq!(view.get_second().size().width, 0);
+            assert!(jobs.borrow().is_none());
+            app.global::<Art>().invoke_dismiss();
+            controller.borrow_mut().sync(&app, &data, now);
+        }
     }
 
     #[test]

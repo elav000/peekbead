@@ -26,4 +26,5 @@ slint-build = "=1.19.1"
 path = "../server"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }

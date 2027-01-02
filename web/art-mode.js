@@ -95,8 +95,8 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
     if (session.glance) {
       if (session.mode === "automatic" && online && (!canStart || selectedChanged)) return exit();
       if (slidesChanged) {
-        // A missing primary revokes the generation, possibly before its HTTP
-        // error arrives. Re-listing immediately can revoke every new generation.
+        // A removal can revoke the generation before its HTTP error arrives.
+        // Re-listing immediately can revoke every new generation.
         const revoked = session.source === "jellyfin" && dashboard?.slideshow &&
           dashboard.source === "jellyfin" && dashboard.libraryId === oldDashboard.libraryId;
         return startGlance(session.mode, revoked);
@@ -155,10 +155,7 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
   async function draw(run, ids, signal) {
     const usable = ids.filter(id => !run.broken.has(id));
     let bag = usable.filter(id => !run.seen.has(id));
-    if (!bag.length) {
-      run.seen.clear();
-      bag = usable;
-    }
+    if (!bag.length) bag = usable;
     while (bag.length && !signal.aborted) {
       const choices = bag.length > 1 ? bag.filter(id => id !== run.current?.id) : bag;
       const id = choices[Math.floor(random() * choices.length)];
@@ -179,6 +176,8 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
     run.busy = false;
     run.fadeUntil = null;
     run.shownAt = now();
+    run.ids = null;
+    run.seen.clear();
     run.broken.clear();
     renderGlance({ visible: true, current: null });
   }
@@ -249,20 +248,25 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
     const { signal } = run.controller;
     run.busy = true;
     run.fadeUntil = null;
-    let listing = !pinnedId;
+    const reuse = run.source === "jellyfin" && run.ids?.some(id => !run.seen.has(id) && !run.broken.has(id));
+    let listing = !pinnedId && !reuse;
     try {
-      const ids = pinnedId ? [pinnedId] : await (await slideRequest(run, signal)).json();
-      signal.throwIfAborted();
-      const present = new Set(ids);
-      listing = false;
-      for (const id of run.broken) if (!present.has(id)) run.broken.delete(id);
-      for (const id of run.seen) if (!present.has(id)) run.seen.delete(id);
-      if (run.next && !present.has(run.next.id)) {
-        run.next.image.close();
-        run.next = null;
-      }
-      if (run.source === "jellyfin" && run.current && !present.has(run.current.id)) {
-        return clearGlance(run, "Photo removed from the library.");
+      let ids = pinnedId ? [pinnedId] : run.ids;
+      if (listing) {
+        ids = await (await slideRequest(run, signal)).json();
+        signal.throwIfAborted();
+        const present = new Set(ids);
+        listing = false;
+        for (const id of run.broken) if (!present.has(id)) run.broken.delete(id);
+        for (const id of run.seen) if (!present.has(id)) run.seen.delete(id);
+        if (run.next && !present.has(run.next.id)) {
+          run.next.image.close();
+          run.next = null;
+        }
+        if (run.source === "jellyfin" && run.current && !present.has(run.current.id)) {
+          return clearGlance(run, "Photo removed from the library.");
+        }
+        if (run.glance) run.ids = ids;
       }
       if (run.next && run.source === "jellyfin") {
         run.next.authorizedAt = await validate(run, run.next, signal);
@@ -275,7 +279,7 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
       }
       run.shownAt = now();
       if (!slide) {
-        if (present.has(run.current?.id)) return;
+        if (ids.includes(run.current?.id)) return;
         const message = run.source === "covers" ? "No usable covers yet. Play music on Jellyfin or choose an album to save its cover."
           : ids.length ? "No usable photos. Check the image files." : "No photos found in this folder or library.";
         if (run.glance) return clearGlance(run, message);
@@ -287,6 +291,8 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
       old?.image.close();
       run.current = slide;
       run.next = null;
+      // A preload may wrap the shuffle before the cycle's manifest refresh.
+      if (run.seen.has(slide.id)) run.seen.clear();
       run.seen.add(slide.id);
       if (run.glance) {
         if (run.source === "jellyfin") {
@@ -300,7 +306,6 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
         renderGlance({ visible: true, current: slide, source: run.source });
         if (old && !cut) {
           run.fadeUntil = now() + FADE_MS;
-          run.ids = ids;
           return;
         }
       } else {

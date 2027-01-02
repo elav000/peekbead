@@ -516,10 +516,17 @@ async fn fetch_photo(
             _ => unreachable!("cover-only request"),
         }
     }
+    // A photo manifest may require hundreds of upstream pages. Keep individual
+    // image and access requests short even when listing a large library.
+    let timeout = if matches!(job.request, ArtRequest::Manifest) {
+        Duration::from_secs(300)
+    } else {
+        Duration::from_secs(20)
+    };
     let mut request = client
         .get(url)
         .query(&[("generation", &job.generation)])
-        .timeout(Duration::from_secs(20));
+        .timeout(timeout);
     if matches!(job.request, ArtRequest::Validate(_)) {
         request = request.query(&[("validate", 1)]);
     }
@@ -614,6 +621,35 @@ mod tests {
     use std::sync::mpsc as sync;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn glance_photo_manifest_allows_more_than_twenty_seconds_for_pagination() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let client = reqwest::Client::new();
+        let job = ArtJob {
+            serial: 1,
+            generation: "g".into(),
+            media: Media::Photos,
+            request: ArtRequest::Manifest,
+        };
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "GET /api/photos?generation=g HTTP/1.1\r\n");
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(25)).await;
+            tokio::time::resume();
+            let _ = stream
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n[\"a\"]")
+                .await;
+        };
+        let (_, reply) = tokio::join!(server, fetch_art(&client, &origin, job));
+        assert!(matches!(reply, Ok(ArtReply::Manifest(ids)) if ids == ["a"]));
+    }
 
     #[tokio::test]
     async fn glance_photo_validation_and_denial_do_not_wait_for_the_body() {

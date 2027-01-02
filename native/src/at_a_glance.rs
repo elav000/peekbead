@@ -300,6 +300,22 @@ mod tests {
             let size = view.get_first().size();
             assert_eq!((size.width, size.height), (218, 324));
             capture(&app, "glance-service.png");
+
+            // A relist must replace the single held image without re-entering.
+            image::RgbImage::new(100, 50)
+                .save(folder.join("portrait.png"))
+                .unwrap();
+            let next = Duration::from_secs(180);
+            state.art.borrow_mut().tick(&app, next);
+            while view.get_second().size().width == 0 {
+                if let Ok(update) = received.try_recv() {
+                    state.apply(&app, update, next);
+                } else {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            let size = view.get_second().size();
+            assert_eq!((size.width, size.height), (100, 50));
         };
         tokio::select! {
             result = peekbead::serve(listener, temp.path().to_owned(), false) => panic!("service stopped: {result:?}"),
@@ -625,6 +641,63 @@ mod tests {
     }
 
     #[test]
+    fn glance_jellyfin_lists_on_entry_and_exhaustion_not_each_slide() {
+        let s = Session::new(&glance_snapshot("jellyfin"));
+        s.start();
+        let ids = ["one", "two", "three"];
+        s.listed(&ids, 0);
+        let mut shown = std::collections::HashSet::new();
+        for index in 0..=3 {
+            let t = 5 * index;
+            if index != 0 {
+                s.tick(t - 3);
+            }
+            let ArtRequest::Slide { id, preload } = s.job().request else {
+                panic!()
+            };
+            assert_eq!(preload, index != 0);
+            s.reply(Ok(photo(&id, preload)), t.saturating_sub(3));
+            if index == 3 {
+                shown.clear();
+            }
+            assert!(shown.insert(id.clone()));
+            if preload {
+                s.tick(t);
+                if index == 3 {
+                    s.listed(&ids, t);
+                }
+                assert!(matches!(s.job().request, ArtRequest::Validate(v) if v == id));
+                s.reply(Ok(ArtReply::Validated), t);
+            }
+        }
+        s.app.global::<Art>().invoke_dismiss();
+        s.start();
+        s.listed(&["replacement"], 16);
+        assert!(matches!(s.job().request, ArtRequest::Slide{id, ..} if id == "replacement"));
+    }
+
+    #[test]
+    fn glance_jellyfin_renewal_preempts_a_slow_cycle_listing() {
+        let mut data = glance_snapshot("jellyfin");
+        data.art_mode.interval_seconds = 230;
+        let s = Session::new(&data);
+        s.start();
+        s.listed(&["one"], 0);
+        s.reply(Ok(photo("one", false)), 0);
+        s.tick(230);
+        let listing = s.job();
+        assert!(matches!(listing.request, ArtRequest::Manifest));
+        s.tick(240);
+        assert!(matches!(s.job().request, ArtRequest::Validate(id) if id == "one"));
+        s.reply(Ok(ArtReply::Validated), 241);
+        s.tick(242);
+        assert!(matches!(s.job().request, ArtRequest::Manifest));
+        assert_ne!(listing.serial, s.job().serial);
+        s.tick(300);
+        assert!(s.app.global::<GlanceView>().get_compact());
+    }
+
+    #[test]
     fn glance_jellyfin_preload_must_validate_and_revocation_clears_both() {
         let s = Session::new(&glance_snapshot("jellyfin"));
         s.start();
@@ -645,13 +718,11 @@ mod tests {
         };
         s.reply(Ok(photo(&next, true)), 2);
         s.tick(5);
-        s.listed(&["one", "two"], 5);
         assert!(matches!(s.job().request, ArtRequest::Validate(v) if v == next));
         s.reply(Err(ArtError::Failed("offline".into())), 5);
         assert_eq!(sample(), first, "unverified preload was shown");
         assert_eq!(s.app.global::<GlanceView>().get_second().size().width, 0);
         s.tick(10);
-        s.listed(&["one", "two"], 10);
         assert!(matches!(s.job().request, ArtRequest::Validate(v) if v == next));
         s.reply(Ok(ArtReply::Validated), 10);
         assert_eq!(sample(), first);

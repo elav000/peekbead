@@ -102,6 +102,11 @@ impl Frame {
     }
 
     pub fn show(&mut self, id: String, now: Duration) {
+        // A preload can cross the cycle boundary before the next manifest arrives.
+        // Commit the new shuffle only when that slide actually becomes visible.
+        if self.seen.contains(&id) {
+            self.seen.clear();
+        }
         self.seen.insert(id.clone());
         self.current = Some(id);
         self.shown_at = now;
@@ -121,7 +126,12 @@ impl Frame {
         }
     }
 
-    pub fn next(&mut self, ids: &[String]) -> Option<String> {
+    pub fn exhausted(&self, ids: &[String]) -> bool {
+        ids.iter()
+            .all(|id| self.seen.contains(id) || self.broken.contains(id))
+    }
+
+    pub fn next(&self, ids: &[String]) -> Option<String> {
         let mut choices: Vec<_> = ids
             .iter()
             .filter(|id| !self.broken.contains(*id) && self.current.as_ref() != Some(*id))
@@ -129,9 +139,7 @@ impl Frame {
         if choices.is_empty() {
             return None;
         }
-        if choices.iter().all(|id| self.seen.contains(*id)) {
-            self.seen.clear();
-        } else {
+        if choices.iter().any(|id| !self.seen.contains(*id)) {
             choices.retain(|id| !self.seen.contains(*id));
         }
         Some(choices[fastrand::usize(..choices.len())].clone())

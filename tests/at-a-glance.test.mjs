@@ -174,12 +174,15 @@ test('transient manifest failure preserves fullscreen Art Mode and unexpired Jel
 
   const photos = fixture(['a', 'b'], 'jellyfin');
   await photos.frame.enterGlance();
-  photos.respond = () => error(502);
   await photos.tick(180000);
-  assert.equal(photos.id, 'a');
+  await photos.tick(2000);
+  photos.respond = () => error(502);
+  await photos.tick(178000);
+  assert.match(photos.requests.at(-1).url, /^\/api\/photos\?/);
+  assert.equal(photos.id, 'b');
   await photos.tick(120000);
   assert.equal(photos.id, undefined);
-  assert.deepEqual(photos.closed, ['a', 'b']);
+  assert.deepEqual(photos.closed, ['a', 'b', 'a']);
 });
 
 test('one scoped preload; second hand leaves rotation alone; generation, layout and source clear both frames', async () => {
@@ -230,6 +233,39 @@ test('playback, dismissal and a new library abort pending decodes; late replies 
     assert.equal(d.views.length, count);
     assert.ok(d.closed.includes('b'));
     assert.equal(d.id, d.visible ? 'other' : undefined);
+  }
+});
+
+test('Jellyfin lists on entry and shuffle exhaustion, validating preloads without relisting each slide', async () => {
+  const d = fixture(['a', 'bad', 'b', 'c'], 'jellyfin', 5);
+  d.respond = url => url.includes('/bad?') && error(422);
+  const listings = () => d.requests.filter(r => r.url.startsWith('/api/photos?')).length;
+  await d.frame.enterGlance();
+  assert.equal(d.id, 'a');
+  for (const [i, id] of ['b', 'c', 'a', 'b', 'c', 'a'].entries()) {
+    await d.tick(5000 - (i ? 2000 : 0));
+    assert.equal(d.id, id);
+    assert.equal(listings(), 1 + Math.floor((i + 1) / 3));
+    assert.equal(d.requests.at(-1).url, `/api/photos/${id}?generation=photo%20%2B&validate=1`);
+    await d.tick(2000);
+  }
+  d.frame.exit();
+  d.ids = ['replacement'];
+  await d.frame.enterGlance();
+  assert.equal(listings(), 4);
+  assert.equal(d.id, 'replacement');
+});
+
+test('a missing but authorized Jellyfin primary cannot clear the only good photo', async () => {
+  for (const ids of [['good', 'missing'], ['missing', 'good']]) {
+    const d = fixture(ids, 'jellyfin', 5);
+    d.respond = url => url.includes('/missing?') && error(422);
+    await d.frame.enterGlance();
+    assert.equal(d.id, 'good');
+    await d.tick(5000);
+    assert.equal(d.id, 'good');
+    assert.deepEqual(d.closed, []);
+    assert.equal(d.requests.filter(r => r.url.startsWith('/api/photos?')).length, 2);
   }
 });
 
@@ -500,7 +536,7 @@ test('wall time still expires a Jellyfin slide if the monotonic clock pauses dur
   assert.equal(d.id, undefined);
 });
 
-test('repeated missing Jellyfin primaries and revocation snapshots retry only once per interval', async () => {
+test('repeated missing Jellyfin items and revocation snapshots retry only once per interval', async () => {
   const d = fixture(['missing'], 'jellyfin');
   d.respond = url => url.includes('/missing?') && error(404);
   await d.frame.enterGlance();
