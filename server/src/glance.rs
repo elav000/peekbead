@@ -40,7 +40,9 @@ fn location(value: &Value) -> Result<Value, &'static str> {
 pub struct Glance {
     saved: Value,
     observation: Value,
-    last_success: Option<Instant>,
+    last_observation: Option<Instant>,
+    details: Value,
+    last_forecast: Option<Instant>,
     air: Option<(i32, Instant)>,
     status: &'static str,
 }
@@ -60,7 +62,9 @@ impl Glance {
             saved: json!({"clock": if MODES.contains(&clock) { clock } else { "12-hour" },
                 "unit": if UNITS.contains(&unit) { unit } else { "F" }, "location": location}),
             observation: Value::Null,
-            last_success: None,
+            last_observation: None,
+            details: Value::Null,
+            last_forecast: None,
             air: None,
             status,
         }
@@ -69,6 +73,7 @@ impl Glance {
     pub fn snapshot(&self) -> Value {
         let mut value = self.saved.clone();
         value["observation"] = self.observation.clone();
+        value["details"] = self.details.clone();
         value["status"] = json!(self.status);
         value
     }
@@ -87,7 +92,9 @@ impl Glance {
         self.saved = saved;
         if refresh {
             self.observation = Value::Null;
-            self.last_success = None;
+            self.last_observation = None;
+            self.details = Value::Null;
+            self.last_forecast = None;
             self.air = None;
             self.status = if location.is_null() {
                 "disabled"
@@ -109,14 +116,20 @@ impl Glance {
         if self.saved["location"] != *location || self.saved["unit"] != *unit {
             return None;
         }
-        let delay = if let Some(forecast) = forecast {
-            self.observation = forecast;
-            self.last_success = Some(now);
+        // The player requires all three fields; partial forecasts refresh only the dashboard.
+        let player = forecast.as_ref().filter(|data| {
+            ["temperature", "code", "day"]
+                .iter()
+                .all(|key| !data[key].is_null())
+        });
+        let delay = if let Some(player) = player {
+            self.observation = player.clone();
+            self.last_observation = Some(now);
             self.status = "ready";
             900
         } else {
             if self
-                .last_success
+                .last_observation
                 .is_some_and(|time| now.duration_since(time) >= MAX_AGE)
             {
                 self.observation = Value::Null;
@@ -132,9 +145,26 @@ impl Glance {
             self.air
                 .filter(|(_, time)| now.duration_since(*time) < MAX_AGE)
         });
-        if !self.observation.is_null() {
-            self.observation["aqi"] = json!(self.air.map(|(value, _)| value));
-            self.observation["aqiStale"] = json!(self.air.is_some() && aqi.is_none());
+        if let Some(forecast) = forecast {
+            self.details = forecast;
+            self.last_forecast = Some(now);
+            self.details["stale"] = json!(false);
+        } else if self
+            .last_forecast
+            .is_some_and(|time| now.duration_since(time) < MAX_AGE)
+        {
+            self.details["stale"] = json!(true);
+        } else if self.air.is_some() {
+            self.details = forecast_fields(&Value::Null);
+            self.details["stale"] = json!(false);
+        } else {
+            self.details = Value::Null;
+        }
+        for reading in [&mut self.observation, &mut self.details] {
+            if !reading.is_null() {
+                reading["aqi"] = json!(self.air.map(|(value, _)| value));
+                reading["aqiStale"] = json!(self.air.is_some() && aqi.is_none());
+            }
         }
         Some(delay)
     }
@@ -256,23 +286,29 @@ fn precipitation(data: &Value) -> Option<(i32, u64)> {
 }
 
 fn parse_forecast(data: &Value) -> Option<Value> {
+    let fields = forecast_fields(data);
+    fields
+        .as_object()?
+        .values()
+        .any(|value| !value.is_null())
+        .then_some(fields)
+}
+
+fn forecast_fields(data: &Value) -> Value {
     let value = &data["current"];
-    let temperature = value["temperature_2m"].as_f64()?;
-    let code = value["weather_code"].as_u64().filter(|code| *code <= 99)?;
-    let day = value["is_day"].as_u64().filter(|day| *day <= 1)?;
     let daily = &data["daily"];
     let (precip, hours) = precipitation(data).unzip();
-    Some(json!({
-        "temperature": temperature.round_ties_even(),
-        "code": code,
-        "day": day == 1,
+    json!({
+        "temperature": value["temperature_2m"].as_f64().map(f64::round_ties_even),
+        "code": value["weather_code"].as_u64().filter(|code| *code <= 99),
+        "day": value["is_day"].as_u64().filter(|day| *day <= 1).map(|day| day == 1),
         "high": rounded(&daily["temperature_2m_max"][0]),
         "low": rounded(&daily["temperature_2m_min"][0]),
         "feelsLike": rounded(&value["apparent_temperature"]),
         "wind": nonnegative(&value["wind_speed_10m"]),
         "precip": precip,
         "precipHours": hours,
-    }))
+    })
 }
 
 pub async fn poll(app: App) {
@@ -365,7 +401,8 @@ mod tests {
         assert_eq!(observation.get("precip"), Some(&Value::Null));
         assert_eq!(observation.get("precipHours"), Some(&Value::Null));
         data["current"]["is_day"] = json!(2);
-        assert!(parse_forecast(&data).is_none());
+        assert_eq!(parse_forecast(&data).unwrap()["day"], Value::Null);
+        assert!(parse_forecast(&json!({})).is_none());
         assert_eq!(parse_aqi(&json!({"current":{"us_aqi":32.3}})), Some(32));
         assert_eq!(parse_aqi(&json!({"current":{"us_aqi":-1}})), None);
         assert_eq!(parse_aqi(&json!({"current":{"european_aqi":20}})), None);
@@ -401,6 +438,78 @@ mod tests {
         assert_eq!(fields["current"], "us_aqi");
         assert_eq!(fields["latitude"], "10.0");
         assert_eq!(fields["longitude"], "20.0");
+    }
+
+    #[test]
+    fn missing_player_fields_do_not_hide_other_dashboard_readings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weather.json");
+        let settings = preferences();
+        let mut glance = Glance::new(&path);
+        assert!(matches!(glance.change(&path, &settings), Ok(true)));
+        for (missing, key) in [
+            ("temperature_2m", "temperature"),
+            ("weather_code", "code"),
+            ("is_day", "day"),
+        ] {
+            let mut data = weather();
+            data["current"].as_object_mut().unwrap().remove(missing);
+            glance
+                .update(
+                    &settings["location"],
+                    &settings["unit"],
+                    parse_forecast(&data),
+                    None,
+                    Instant::now(),
+                )
+                .unwrap();
+            let snapshot = glance.snapshot();
+            assert!(snapshot["observation"].is_null());
+            assert_eq!(snapshot["status"], "unavailable");
+            let mut expected = json!({
+                "temperature": -2.0, "code": 3, "day": false,
+                "high": 5, "low": -9, "feelsLike": -7, "wind": 13,
+                "precip": 35, "precipHours": 1, "aqi": null,
+                "stale": false, "aqiStale": false,
+            });
+            expected[key] = Value::Null;
+            assert_eq!(snapshot["details"], expected);
+        }
+    }
+
+    #[test]
+    fn fresh_partial_details_outlive_the_stale_player_forecast() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weather.json");
+        let settings = preferences();
+        let mut glance = Glance::new(&path);
+        assert!(matches!(glance.change(&path, &settings), Ok(true)));
+        let now = Instant::now();
+        let mut poll = |seconds, forecast| {
+            glance
+                .update(
+                    &settings["location"],
+                    &settings["unit"],
+                    forecast,
+                    None,
+                    now + Duration::from_secs(seconds),
+                )
+                .unwrap();
+            glance.snapshot()
+        };
+        poll(0, parse_forecast(&weather()));
+        let partial = json!({"current": {"temperature_2m": 10.0}});
+        let snapshot = poll(900, parse_forecast(&partial));
+        assert_eq!(snapshot["status"], "stale");
+        assert_eq!(snapshot["observation"]["temperature"], json!(-2.0));
+        assert_eq!(snapshot["details"]["temperature"], json!(10.0));
+        assert!(snapshot["details"]["code"].is_null());
+        assert_eq!(snapshot["details"]["stale"], false);
+        let snapshot = poll(3600, None);
+        assert!(snapshot["observation"].is_null());
+        assert_eq!(snapshot["details"]["temperature"], json!(10.0));
+        assert_eq!(snapshot["details"]["stale"], true);
+        assert_eq!(poll(4500, None).get("details"), Some(&Value::Null));
     }
 
     #[test]
@@ -446,9 +555,21 @@ mod tests {
         let snapshot = poll(8100, None, Some(43));
         assert_eq!(snapshot["status"], "unavailable");
         assert!(snapshot["observation"].is_null());
+        assert_eq!(
+            snapshot["details"],
+            json!({
+                "temperature": null, "code": null, "day": null,
+                "high": null, "low": null, "feelsLike": null, "wind": null,
+                "precip": null, "precipHours": null, "aqi": 43,
+                "stale": false, "aqiStale": false,
+            })
+        );
         let snapshot = poll(8220, fresh(), None);
         assert_eq!(snapshot["observation"]["aqi"], 43);
         assert_eq!(snapshot["observation"]["aqiStale"], true);
+
+        assert_eq!(snapshot["details"]["aqiStale"], true);
+        assert_eq!(snapshot["details"]["stale"], false);
 
         let mut clock_only = settings;
         clock_only["clock"] = json!("24-hour");
@@ -485,6 +606,7 @@ mod tests {
             );
             assert_eq!(glance.snapshot()["status"], "loading");
             assert!(glance.snapshot()["observation"].is_null());
+            assert_eq!(glance.snapshot().get("details"), Some(&Value::Null));
             glance
                 .update(
                     &settings["location"],
