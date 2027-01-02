@@ -3,6 +3,15 @@ import assert from 'node:assert/strict';
 import { backgroundPalette, createArtMode } from '../web/art-mode.js';
 import { createArtPicker } from '../web/art-picker.js';
 
+test('low-contrast grayscale detail keeps the blur', () => {
+  const detail = new Uint8ClampedArray(96 * 96 * 4);
+  for (let i = 0; i < 96 * 96; i++) {
+    const v = 8 + (i % 96 + 7 * Math.floor(i / 96)) % 48;
+    detail.set([v, v, v, 255], i * 4);
+  }
+  assert.equal(backgroundPalette(detail), null);
+});
+
 test('adaptive backgrounds preserve detail and shade solid covers', () => {
   function sample(rgb) {
     const pixels = new Uint8ClampedArray(100 * 50 * 4);
@@ -22,6 +31,8 @@ test('adaptive backgrounds preserve detail and shade solid covers', () => {
   assert.deepEqual(backgroundPalette(noisy), charcoal);
   const accented = sample(i => i >= 4800 ? [240, 24, 12] : black(i));
   assert.deepEqual(backgroundPalette(accented), [[118, 46, 42], [9, 10, 13]]);
+  const dimGreen = sample(i => [0, i < 200 ? 90 : 0, 0]);
+  assert.deepEqual(backgroundPalette(dimGreen), [[38, 68, 38], [9, 10, 13]]);
 });
 
 function snapshot(state = 'idle', changes = {}) {

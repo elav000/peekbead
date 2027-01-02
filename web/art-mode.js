@@ -186,18 +186,22 @@ export function backgroundPalette(rgba) {
     return bins.findIndex(n => (sum += n) > count / 2);
   });
   let flat = 0;
+  let core = 0;
   let accents = 0;
   const accent = [0, 0, 0];
   for (let i = 0; i < rgba.length; i += 4) {
     const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
-    if (Math.abs(r - median[0]) <= 24 && Math.abs(g - median[1]) <= 24 && Math.abs(b - median[2]) <= 24) flat++;
+    const distance = Math.max(Math.abs(r - median[0]), Math.abs(g - median[1]), Math.abs(b - median[2]));
+    if (distance <= 24) flat++;
+    if (distance <= 12) core++;
     const high = Math.max(r, g, b);
-    if (high >= 96 && high - Math.min(r, g, b) >= 64) {
+    if (high - Math.min(r, g, b) >= 64) {
       accents++;
       for (let c = 0; c < 3; c++) accent[c] += rgba[i + c];
     }
   }
-  if (flat * 5 < count * 4) return null;
+  // Require a tight cluster too, so low-contrast photos keep the blur.
+  if (flat * 5 < count * 4 || core * 3 < count * 2) return null;
   if (median.every(c => c <= 32)) {
     const inner = accents * 100 >= count ? accent.map(sum => 38 + Math.floor(sum / accents / 3)) : [64, 66, 72];
     return [inner, [9, 10, 13]];

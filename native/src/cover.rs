@@ -48,22 +48,27 @@ fn palette(sample: &RgbaImage) -> Option<([u8; 3], [u8; 3])> {
             .unwrap_or(0) as u8
     });
     let mut flat = 0;
+    let mut core = 0;
     let mut accent = [0u32; 3];
     let mut accents = 0;
     for p in sample.pixels() {
-        if (0..3).all(|i| p[i].abs_diff(median[i]) <= 24) {
-            flat += 1;
-        }
+        let distance = p[0]
+            .abs_diff(median[0])
+            .max(p[1].abs_diff(median[1]))
+            .max(p[2].abs_diff(median[2]));
+        flat += u32::from(distance <= 24);
+        core += u32::from(distance <= 12);
         let high = p[0].max(p[1]).max(p[2]);
         let low = p[0].min(p[1]).min(p[2]);
-        if high >= 96 && high - low >= 64 {
+        if high - low >= 64 {
             accents += 1;
             for i in 0..3 {
                 accent[i] += u32::from(p[i]);
             }
         }
     }
-    if count == 0 || flat * 5 < count * 4 {
+    // A narrow tonal range alone can also describe a low-contrast photograph.
+    if count == 0 || flat * 5 < count * 4 || core * 3 < count * 2 {
         return None;
     }
     if median.iter().all(|&c| c <= 32) {
@@ -147,6 +152,22 @@ mod adaptive_background {
             Rgba([v, v, v, 255])
         });
         assert_eq!(palette(&ramp), None);
+    }
+
+    #[test]
+    fn low_contrast_detail_keeps_blur() {
+        let detail = RgbaImage::from_fn(96, 96, |x, y| {
+            let v = 8 + ((x + 7 * y) % 48) as u8;
+            Rgba([v, v, v, 255])
+        });
+        assert_eq!(palette(&detail), None);
+    }
+
+    #[test]
+    fn dim_saturated_accent_tints_charcoal() {
+        let sample =
+            RgbaImage::from_fn(50, 50, |x, _| Rgba([0, if x < 2 { 90 } else { 0 }, 0, 255]));
+        assert_eq!(palette(&sample), Some(([38, 68, 38], [9, 10, 13])));
     }
 
     #[test]
