@@ -425,6 +425,44 @@ mod tests {
         assert!(!g.get_active());
     }
 
+    fn unavailable_manifest(source: &str) {
+        let mut data = glance_snapshot(source);
+        data.art_mode.available = source == "covers";
+        let s = Session::new(&data);
+        let view = s.app.global::<GlanceView>();
+        s.start();
+        s.listed(&["one", "two"], 0);
+        s.reply(Ok(photo("one", false)), 0);
+        s.tick(2);
+        s.reply(Ok(photo("two", true)), 2);
+        assert!(view.get_first().size().width > 0 && view.get_second().size().width > 0);
+        s.tick(5);
+        assert!(matches!(s.job().request, ArtRequest::Manifest));
+        s.reply(Err(ArtError::Failed("Source unavailable".into())), 5);
+        s.empty();
+        s.tick(9);
+        assert!(s.jobs.borrow().is_none());
+        s.tick(10);
+        assert!(matches!(s.job().request, ArtRequest::Manifest));
+        s.reply(Err(ArtError::Failed("Source unavailable".into())), 10);
+        s.empty();
+        s.app
+            .global::<Dashboard>()
+            .invoke_navigate("dashboard".into());
+        s.listed(&["one"], 11);
+        assert_eq!(view.get_status(), "Source unavailable");
+    }
+
+    #[test]
+    fn glance_local_manifest_failure_clears_both_layers_until_retry() {
+        unavailable_manifest("local");
+    }
+
+    #[test]
+    fn glance_cover_manifest_failure_clears_both_layers_until_retry() {
+        unavailable_manifest("covers");
+    }
+
     #[test]
     fn glance_empty_broken_retry_rotation_and_scope_change() {
         let mut data = glance_snapshot("local");
@@ -566,6 +604,36 @@ mod tests {
         s.listed(&["one", "two"], 15);
         s.reply(Err(ArtError::Denied), 15);
         s.empty();
+    }
+
+    #[test]
+    fn glance_single_photo_renewal_recovery_clears_settings_error() {
+        let mut data = glance_snapshot("jellyfin");
+        data.art_mode.interval_seconds = 3600;
+        let s = Session::new(&data);
+        let view = s.app.global::<GlanceView>();
+        s.start();
+        s.listed(&["one"], 0);
+        s.reply(Ok(photo("one", false)), 0);
+        s.tick(240);
+        s.reply(Err(ArtError::Failed("Renewal failed".into())), 240);
+        s.tick(255);
+        assert!(matches!(s.job().request, ArtRequest::Validate(id) if id == "one"));
+        s.reply(Ok(ArtReply::Validated), 255);
+        s.tick(300);
+        assert!(view.get_compact());
+        s.app
+            .global::<Dashboard>()
+            .invoke_navigate("dashboard".into());
+        s.reply(
+            Ok(ArtReply::Libraries(vec![crate::backend::Library {
+                id: "album".into(),
+                name: "Photos".into(),
+            }])),
+            301,
+        );
+        s.listed(&["one"], 301);
+        assert_eq!(view.get_status(), "");
     }
 
     #[test]

@@ -728,13 +728,16 @@ impl Controller {
                 self.issue = message;
                 if renewing {
                     self.renew_after = now + Duration::from_secs(15);
-                } else if self.frame.active() {
-                    self.frame.shown_at = now;
-                } else {
+                } else if !self.frame.active()
+                    || (!private && matches!(job.request, ArtRequest::Manifest))
+                {
                     self.clear_slides(window);
+                } else {
+                    self.frame.shown_at = now;
                 }
             }
             Ok(ArtReply::Validated) if renewing => {
+                self.issue.clear();
                 self.authorize(window);
             }
             Ok(ArtReply::Validated) => {
@@ -1496,7 +1499,11 @@ mod art_mode_native {
         receive(Ok(ArtReply::Manifest(vec!["b".into()])), 602);
         receive(Ok(slide("b", false, false)), 602);
         controller.borrow_mut().tick(&app, sec(607));
-        receive(Err(ArtError::Denied), 607);
+        receive(Err(ArtError::Failed("Storage unavailable".into())), 607);
+        assert!(art.get_active());
+        assert_eq!(controller.borrow().frame.current(), Some("b"));
+        controller.borrow_mut().tick(&app, sec(612));
+        receive(Err(ArtError::Denied), 612);
         assert!(!art.get_active());
     }
 }
