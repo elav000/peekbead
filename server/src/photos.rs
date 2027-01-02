@@ -87,7 +87,10 @@ pub struct Photos {
     saved: Saved,
     folder: PathBuf,
     generation: String,
-    entries: HashMap<String, Photo>,
+    entries: Arc<HashMap<String, Photo>>,
+    // An empty listing is still authorized. Suppress repeated denial snapshots
+    // until another successful listing or a settings change restores access.
+    revoked: bool,
 }
 
 impl Photos {
@@ -112,7 +115,8 @@ impl Photos {
             saved,
             folder: home.join("Pictures/PeekBead"),
             generation: Uuid::new_v4().simple().to_string(),
-            entries: HashMap::new(),
+            entries: Arc::default(),
+            revoked: false,
         }
     }
 
@@ -125,7 +129,8 @@ impl Photos {
 
     fn rotate(&mut self) {
         self.generation = Uuid::new_v4().simple().to_string();
-        self.entries.clear();
+        self.entries = Arc::default();
+        self.revoked = false;
     }
 
     pub fn replace_connection(&mut self, directory: &Path, connection: &Connection) {
@@ -137,10 +142,11 @@ impl Photos {
     }
 
     pub fn revoke(&mut self) -> bool {
-        if self.saved.options.source != Source::Jellyfin || self.entries.is_empty() {
+        if self.saved.options.source != Source::Jellyfin || self.revoked {
             return false;
         }
         self.rotate();
+        self.revoked = true;
         true
     }
 
@@ -171,8 +177,7 @@ pub async fn change(app: &App, payload: &Value) -> Result<()> {
         if playback::id(&json!(options.library_id)).as_ref() != Some(&options.library_id) {
             return Err("Choose a listed photo library.".into());
         }
-        let remote = Remote::new(app, generation)?;
-        let views = guarded(app, generation, remote.libraries()).await?;
+        let views = visible_libraries(app, generation).await?;
         if !views.iter().any(|view| view.id == options.library_id) {
             return Err(DENIED);
         }
@@ -264,57 +269,101 @@ pub async fn libraries(
     Query(query): Query<PhotoQuery>,
 ) -> Result<Json<Vec<Library>>> {
     query.check(&app, &headers)?;
-    let remote = Remote::new(&app, &query.generation)?;
-    guarded(&app, &query.generation, remote.libraries())
-        .await
-        .map(Json)
+    visible_libraries(&app, &query.generation).await.map(Json)
+}
+
+async fn visible_libraries(app: &App, generation: &str) -> Result<Vec<Library>> {
+    let remote = Remote::new(app, generation)?;
+    let views = guarded(app, generation, remote.libraries()).await?;
+    let mut model = app.model();
+    let photos = &mut model.photos;
+    photos.check(generation)?;
+    let selected = &photos.saved.options.library_id;
+    if !selected.is_empty() && !views.iter().any(|view| &view.id == selected) && photos.revoke() {
+        app.publish();
+    }
+    Ok(views)
 }
 
 pub async fn list(
     State(app): State<App>,
     headers: HeaderMap,
     Query(query): Query<PhotoQuery>,
-) -> Result<Json<Vec<String>>> {
+) -> Result<Response> {
     query.check(&app, &headers)?;
-    let (options, folder) = {
+    // Bound complete listings independently of image loads and access checks.
+    let permit = app
+        .photo_listing
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("photo listing");
+    let generation = query.generation;
+    let (options, folder, previous) = {
         let model = app.model();
         let photos = &model.photos;
-        photos.check(&query.generation)?;
-        (photos.saved.options.clone(), photos.folder.clone())
+        photos.check(&generation)?;
+        (
+            photos.saved.options.clone(),
+            photos.folder.clone(),
+            photos.entries.clone(),
+        )
     };
-    let generation = &query.generation;
-    let items = match options.source {
+    let remote_items = match options.source {
         Source::Covers => return Err(MISSING),
-        Source::Local => spawn_blocking(move || local::list(&folder))
-            .await
-            .map_err(|_| FOLDER)??,
+        Source::Local => None,
         Source::Jellyfin => {
-            let remote = Remote::new(&app, generation)?;
-            guarded(&app, generation, remote.list(&options.library_id)).await?
+            let remote = Remote::new(&app, &generation)?;
+            Some(guarded(&app, &generation, remote.list(&options.library_id)).await?)
         }
     };
-    let mut entries = HashMap::with_capacity(items.len());
-    for photo in items {
-        let key = match &photo {
-            Photo::Local(name) => name.as_encoded_bytes(),
-            Photo::Jellyfin(id) => id.as_bytes(),
+    spawn_blocking(move || {
+        let _permit = permit;
+        let items = match remote_items {
+            Some(items) => items,
+            None => local::list(&folder)?,
         };
-        let id = format!(
-            "{:x}",
-            Sha256::new()
-                .chain_update(generation)
-                .chain_update(key)
-                .finalize()
-        );
-        if entries.insert(id, photo).is_some() {
-            return Err(OFFLINE);
+        let mut entries = HashMap::with_capacity(items.len());
+        for photo in items {
+            let key = match &photo {
+                Photo::Local(name) => name.as_encoded_bytes(),
+                Photo::Jellyfin(id) => id.as_bytes(),
+            };
+            let id = format!(
+                "{:x}",
+                Sha256::new()
+                    .chain_update(&generation)
+                    .chain_update(key)
+                    .finalize()
+            );
+            if entries.insert(id, photo).is_some() {
+                return Err(OFFLINE);
+            }
         }
-    }
-    let ids = entries.keys().cloned().collect();
-    let mut model = app.model();
-    model.photos.check(generation)?;
-    model.photos.entries = entries;
-    Ok(Json(ids))
+        let removed = options.source == Source::Jellyfin
+            && previous.keys().any(|id| !entries.contains_key(id));
+        if removed {
+            let mut model = app.model();
+            model.photos.check(&generation)?;
+            model.photos.revoke();
+            app.publish();
+            // Empty is still useful to settings. Never return surviving IDs
+            // scoped to a generation we just invalidated.
+            return if entries.is_empty() {
+                Ok(Json(Vec::<String>::new()).into_response())
+            } else {
+                Err(STALE)
+            };
+        }
+        let response = Json(entries.keys().collect::<Vec<_>>()).into_response();
+        let mut model = app.model();
+        model.photos.check(&generation)?;
+        model.photos.entries = Arc::new(entries);
+        model.photos.revoked = false;
+        Ok(response)
+    })
+    .await
+    .map_err(|_| OFFLINE)?
 }
 
 pub async fn photo(
@@ -411,6 +460,20 @@ fn fit(bytes: &[u8]) -> Option<Vec<u8>> {
         (218, 324)
     };
     let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    if image.color().has_alpha() {
+        // Flatten against the dashboard before filtering: even fully transparent
+        // pixels can contain private RGB data that JPEG would otherwise expose.
+        let mut rgba = image.into_rgba8();
+        for pixel in rgba.pixels_mut() {
+            let alpha = u16::from(pixel[3]);
+            for (channel, background) in pixel.0[..3].iter_mut().zip([9, 14, 21]) {
+                *channel =
+                    ((u16::from(*channel) * alpha + background * (255 - alpha) + 127) / 255) as u8;
+            }
+            pixel[3] = 255;
+        }
+        image = DynamicImage::ImageRgba8(rgba);
+    }
     if image.width() > width || image.height() > height {
         image = image.thumbnail(width, height);
     }
@@ -709,5 +772,63 @@ mod tests {
                 .unwrap();
             assert!(fit(bytes.get_ref()).is_none());
         }
+    }
+
+    #[test]
+    fn photos_fit_composites_transparency_before_downsampling() {
+        let image = image::RgbaImage::from_fn(436, 40, |x, _| {
+            if x < 200 || x % 2 == 0 {
+                image::Rgba([255, 0, 0, 0])
+            } else {
+                image::Rgba([9, 14, 21, 255])
+            }
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let fitted = image::load_from_memory(&fit(png.get_ref()).unwrap())
+            .unwrap()
+            .into_rgb8();
+        for pixel in fitted.pixels() {
+            assert!(
+                pixel
+                    .0
+                    .into_iter()
+                    .zip([9, 14, 21])
+                    .all(|(got, expected)| got.abs_diff(expected) <= 3),
+                "{pixel:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn photos_queued_listing_cannot_publish_after_generation_changes() {
+        use axum::{
+            extract::{Query, State},
+            http::{HeaderMap, StatusCode},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let app = crate::Display::new(temp.path().to_owned(), false).unwrap();
+        let generation = app.model().photos.generation.clone();
+        let folder = app.model().photos.folder.clone();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("test.jpg"), b"test").unwrap();
+        let busy = app.photo_listing.acquire().await.unwrap();
+        let listing = super::list(
+            State(app.clone()),
+            HeaderMap::new(),
+            Query(super::PhotoQuery {
+                generation,
+                validate: None,
+            }),
+        );
+        tokio::pin!(listing);
+        assert!(futures_util::poll!(&mut listing).is_pending());
+        app.model().photos.rotate();
+        drop(busy);
+        assert!(matches!(
+            listing.await,
+            Err(crate::ApiError(StatusCode::CONFLICT, _))
+        ));
+        assert!(app.model().photos.entries.is_empty());
     }
 }

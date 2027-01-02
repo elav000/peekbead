@@ -2717,6 +2717,7 @@ const OTHER_PHOTO: &str = "33333333333333333333333333333333";
 
 #[derive(Default)]
 struct PhotoServer {
+    single: AtomicBool,
     hidden: AtomicBool,
     denied: AtomicBool,
     removed: AtomicBool,
@@ -2746,10 +2747,11 @@ async fn photo_server(temp: &Path) -> (Arc<PhotoServer>, String, JoinHandle<()>)
             assert_eq!(q["parentId"],PHOTO_LIBRARY);
             assert_eq!(q["userId"],"listener");
             assert_eq!(q["recursive"],"true");
+            if fake.removed.load(Ordering::Relaxed) { return Json(page(vec![],0)); }
             let (id,total) = if let Some(id) = q["ids"].as_str() {
-                if fake.removed.load(Ordering::Relaxed) { return Json(page(vec![],0)); }
                 (id,1)
-            } else if q["startIndex"] == "0" { (PHOTO,2) } else { assert_eq!(q["startIndex"],"1"); (OTHER_PHOTO,2) };
+            } else if fake.single.load(Ordering::Relaxed) { (PHOTO,1) }
+            else if q["startIndex"] == "0" { (PHOTO,2) } else { assert_eq!(q["startIndex"],"1"); (OTHER_PHOTO,2) };
             Json(page(vec![json!({"Id":id,"Type":"Photo"})],total))
         }))
         .route("/Items/{id}/Images/Primary", get(|State(fake):State<Arc<PhotoServer>>,Query(q):Query<Value>| async move {
@@ -2935,6 +2937,66 @@ async fn photos_replacement_forgets_library_and_rejects_inflight_image_and_stale
     task.abort();
     let (base, task) = kiosk(temp.path(), false).await;
     assert_eq!(photo_state(&base).await["atAGlance"]["libraryId"], "");
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn photos_successful_relists_revoke_other_viewers_single_photo_hold() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fake, _, upstream) = photo_server(temp.path()).await;
+    let (base, task) = kiosk(temp.path(), false).await;
+    let initial = photo_state(&base).await;
+    let options = photo_options(&initial, "jellyfin", PHOTO_LIBRARY);
+    assert_eq!(command(&base, "at-a-glance", options).await.status(), 200);
+    let mut viewer = websocket(&base).await;
+    let mut settings = websocket(&base).await;
+    let mut active = snapshot(&mut viewer, ART_WAIT, |_| true).await;
+    // A partial removal must not return the surviving item's now-stale ID.
+    let initial_ids: Vec<String> = photo_get(&base, &active, "", false)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial_ids.len(), 2);
+    fake.single.store(true, Ordering::Relaxed);
+    assert_eq!(photo_get(&base, &active, "", false).await.status(), 409);
+    active = snapshot(&mut viewer, ART_WAIT, |s| {
+        s["atAGlance"]["generation"] != active["atAGlance"]["generation"]
+    })
+    .await;
+    for suffix in ["", "/libraries"] {
+        let generation = &active["atAGlance"]["generation"];
+        let second = snapshot(&mut settings, ART_WAIT, |s| {
+            s["atAGlance"]["generation"] == *generation
+        })
+        .await;
+        let ids: Vec<String> = photo_get(&base, &active, "", false)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        let path = format!("/{}", ids[0]);
+        assert_eq!(photo_get(&base, &active, &path, false).await.status(), 200);
+        // No validation or polling from the first viewer during the hold.
+        fake.removed.store(suffix.is_empty(), Ordering::Relaxed);
+        fake.hidden.store(!suffix.is_empty(), Ordering::Relaxed);
+        let response = photo_get(&base, &second, suffix, false).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.json::<Value>().await.unwrap(), json!([]));
+        let revoked = snapshot(&mut viewer, ART_WAIT, |s| {
+            s["atAGlance"]["generation"] != *generation
+        })
+        .await;
+        assert_eq!(
+            revoked["artMode"]["generation"],
+            active["artMode"]["generation"]
+        );
+        assert_eq!(photo_get(&base, &active, &path, true).await.status(), 409);
+        active = revoked;
+        fake.removed.store(false, Ordering::Relaxed);
+    }
     task.abort();
     upstream.abort();
 }
