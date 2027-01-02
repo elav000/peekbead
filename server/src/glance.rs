@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
 
 use crate::{
@@ -12,7 +12,9 @@ use crate::{
 };
 
 const FORECAST: &str = "https://api.open-meteo.com/v1/forecast";
+const AIR_QUALITY: &str = "https://air-quality-api.open-meteo.com/v1/air-quality";
 const GEOCODING: &str = "https://geocoding-api.open-meteo.com/v1/search";
+const MAX_AGE: Duration = Duration::from_secs(3600);
 const MODES: &[&str] = &["12-hour", "24-hour", "analog"];
 const UNITS: &[&str] = &["F", "C"];
 
@@ -39,6 +41,7 @@ pub struct Glance {
     saved: Value,
     observation: Value,
     last_success: Option<Instant>,
+    air: Option<(i32, Instant)>,
     status: &'static str,
 }
 
@@ -58,6 +61,7 @@ impl Glance {
                 "unit": if UNITS.contains(&unit) { unit } else { "F" }, "location": location}),
             observation: Value::Null,
             last_success: None,
+            air: None,
             status,
         }
     }
@@ -84,6 +88,7 @@ impl Glance {
         if refresh {
             self.observation = Value::Null;
             self.last_success = None;
+            self.air = None;
             self.status = if location.is_null() {
                 "disabled"
             } else {
@@ -91,6 +96,47 @@ impl Glance {
             };
         }
         Ok(refresh)
+    }
+
+    fn update(
+        &mut self,
+        location: &Value,
+        unit: &Value,
+        forecast: Option<Value>,
+        aqi: Option<i32>,
+        now: Instant,
+    ) -> Option<u64> {
+        if self.saved["location"] != *location || self.saved["unit"] != *unit {
+            return None;
+        }
+        let delay = if let Some(forecast) = forecast {
+            self.observation = forecast;
+            self.last_success = Some(now);
+            self.status = "ready";
+            900
+        } else {
+            if self
+                .last_success
+                .is_some_and(|time| now.duration_since(time) >= MAX_AGE)
+            {
+                self.observation = Value::Null;
+            }
+            self.status = if self.observation.is_null() {
+                "unavailable"
+            } else {
+                "stale"
+            };
+            120
+        };
+        self.air = aqi.map(|value| (value, now)).or_else(|| {
+            self.air
+                .filter(|(_, time)| now.duration_since(*time) < MAX_AGE)
+        });
+        if !self.observation.is_null() {
+            self.observation["aqi"] = json!(self.air.map(|(value, _)| value));
+            self.observation["aqiStale"] = json!(self.air.is_some() && aqi.is_none());
+        }
+        Some(delay)
     }
 }
 
@@ -126,29 +172,107 @@ pub async fn search(client: &Client, payload: &Value) -> ApiResult {
     Ok(json!({"locations": locations}))
 }
 
-async fn forecast(client: &Client, location: &Value, unit: &Value) -> Option<Value> {
-    let response = client
-        .get(FORECAST)
-        .query(&[
-            ("latitude", location["latitude"].to_string()),
-            ("longitude", location["longitude"].to_string()),
-            ("current", "temperature_2m,weather_code,is_day".to_owned()),
-            (
-                "temperature_unit",
-                if unit == "F" { "fahrenheit" } else { "celsius" }.to_owned(),
-            ),
-        ])
+fn request(client: &Client, endpoint: &str, location: &Value) -> RequestBuilder {
+    client.get(endpoint).query(&[
+        ("latitude", location["latitude"].to_string()),
+        ("longitude", location["longitude"].to_string()),
+    ])
+}
+
+fn forecast_request(client: &Client, location: &Value, unit: &Value) -> RequestBuilder {
+    let (temperature, speed) = if unit == "F" {
+        ("fahrenheit", "mph")
+    } else {
+        ("celsius", "kmh")
+    };
+    request(client, FORECAST, location).query(&[
+        (
+            "current",
+            "temperature_2m,weather_code,is_day,apparent_temperature,wind_speed_10m",
+        ),
+        ("daily", "temperature_2m_max,temperature_2m_min"),
+        ("hourly", "precipitation_probability"),
+        ("timezone", "auto"),
+        ("forecast_days", "2"),
+        ("timeformat", "unixtime"),
+        ("temperature_unit", temperature),
+        ("wind_speed_unit", speed),
+    ])
+}
+
+fn air_request(client: &Client, location: &Value) -> RequestBuilder {
+    request(client, AIR_QUALITY, location).query(&[("current", "us_aqi")])
+}
+
+async fn fetch(request: RequestBuilder) -> Option<Value> {
+    request
         .send()
         .await
         .ok()?
         .error_for_status()
-        .ok()?;
-    let data: Value = response.json().await.ok()?;
+        .ok()?
+        .json()
+        .await
+        .ok()
+}
+
+fn rounded(value: &Value) -> Option<i32> {
+    let number = value.as_f64()?.round_ties_even();
+    (i32::MIN as f64..=i32::MAX as f64)
+        .contains(&number)
+        .then_some(number as i32)
+}
+
+fn nonnegative(value: &Value) -> Option<i32> {
+    if value.as_f64()? < 0.0 {
+        return None;
+    }
+    rounded(value)
+}
+
+fn parse_aqi(data: &Value) -> Option<i32> {
+    nonnegative(&data["current"]["us_aqi"])
+}
+
+fn precipitation(data: &Value) -> Option<(i32, u64)> {
+    let now = data["current"]["time"].as_u64()?;
+    let hourly = &data["hourly"];
+    let times = hourly["time"].as_array()?;
+    let chances = hourly["precipitation_probability"].as_array()?;
+    // Compare elapsed seconds rather than local clock labels across midnight and DST.
+    let mut peak = None;
+    for (time, chance) in times.iter().zip(chances) {
+        let Some(seconds @ 1..=14400) = time.as_u64().and_then(|t| t.checked_sub(now)) else {
+            continue;
+        };
+        let Some(chance) = chance.as_f64().filter(|p| (0.0..=100.0).contains(p)) else {
+            continue;
+        };
+        if peak.is_none_or(|(best, _)| chance > best) {
+            peak = Some((chance, seconds.div_ceil(3600)));
+        }
+    }
+    peak.map(|(chance, hours)| (chance.round_ties_even() as i32, hours))
+}
+
+fn parse_forecast(data: &Value) -> Option<Value> {
     let value = &data["current"];
     let temperature = value["temperature_2m"].as_f64()?;
     let code = value["weather_code"].as_u64().filter(|code| *code <= 99)?;
     let day = value["is_day"].as_u64().filter(|day| *day <= 1)?;
-    Some(json!({"temperature": temperature.round_ties_even(), "code": code, "day": day == 1}))
+    let daily = &data["daily"];
+    let (precip, hours) = precipitation(data).unzip();
+    Some(json!({
+        "temperature": temperature.round_ties_even(),
+        "code": code,
+        "day": day == 1,
+        "high": rounded(&daily["temperature_2m_max"][0]),
+        "low": rounded(&daily["temperature_2m_min"][0]),
+        "feelsLike": rounded(&value["apparent_temperature"]),
+        "wind": nonnegative(&value["wind_speed_10m"]),
+        "precip": precip,
+        "precipHours": hours,
+    }))
 }
 
 pub async fn poll(app: App) {
@@ -163,38 +287,214 @@ pub async fn poll(app: App) {
             changed.await;
             continue;
         }
-        let result = tokio::select! {
-            result = forecast(&app.client, &location, &unit) => result,
+        let (forecast, air) = tokio::select! {
+            result = async {
+                tokio::join!(
+                    fetch(forecast_request(&app.client, &location, &unit)),
+                    fetch(air_request(&app.client, &location)),
+                )
+            } => result,
             () = changed => continue,
         };
-        let delay = {
-            let mut model = app.model();
-            let glance = &mut model.glance;
-            if glance.saved["location"] != location || glance.saved["unit"] != unit {
-                continue;
-            }
-            if let Some(result) = result {
-                glance.observation = result;
-                glance.last_success = Some(Instant::now());
-                glance.status = "ready";
-                900
-            } else {
-                if glance
-                    .last_success
-                    .is_some_and(|time| time.elapsed() >= Duration::from_secs(3600))
-                {
-                    glance.observation = Value::Null;
-                }
-                glance.status = if glance.observation.is_null() {
-                    "unavailable"
-                } else {
-                    "stale"
-                };
-                120
-            }
+        let forecast = forecast.as_ref().and_then(parse_forecast);
+        let aqi = air.as_ref().and_then(parse_aqi);
+        let Some(delay) =
+            app.model()
+                .glance
+                .update(&location, &unit, forecast, aqi, Instant::now())
+        else {
+            continue;
         };
         app.publish();
         let _ =
             tokio::time::timeout(Duration::from_secs(delay), app.weather_changed.notified()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn weather() -> Value {
+        // Local 22:45 (UTC+05:30), with slots from 22:00 to 03:00 the next day.
+        json!({
+            "current": {"time": 62100, "temperature_2m": -2.5, "weather_code": 3,
+                "is_day": 0, "apparent_temperature": -6.8, "wind_speed_10m": 13.4},
+            "daily": {"temperature_2m_max": [4.6, 9.0], "temperature_2m_min": [-8.7, 1.0]},
+            "hourly": {"time": [59400, 63000, 66600, 70200, 73800, 77400],
+                "precipitation_probability": [98, 35, 12, 30, 35, 99]}
+        })
+    }
+
+    #[test]
+    fn forecast_keeps_today_and_earliest_peak_across_midnight() {
+        let mut data = weather();
+        let observation = parse_forecast(&data).unwrap();
+        assert_eq!(observation["temperature"], json!(-2.0));
+        assert_eq!(observation["code"], 3);
+        assert_eq!(observation["day"], false);
+        assert_eq!(observation["high"], 5);
+        assert_eq!(observation["low"], -9);
+        assert_eq!(observation["feelsLike"], -7);
+        assert_eq!(observation["wind"], 13);
+        assert_eq!(observation["precip"], 35);
+        assert_eq!(observation["precipHours"], 1);
+
+        data["hourly"]["precipitation_probability"][4] = json!(40);
+        let observation = parse_forecast(&data).unwrap();
+        assert_eq!(observation["precip"], 40);
+        assert_eq!(observation["precipHours"], 4);
+    }
+
+    #[test]
+    fn optional_readings_fail_independently_and_zero_is_a_valid_chance() {
+        let mut data = weather();
+        data["daily"]["temperature_2m_max"] = json!([]);
+        data["current"]["wind_speed_10m"] = json!(-1);
+        data["current"]["apparent_temperature"] = json!("bad");
+        data["hourly"]["precipitation_probability"] = json!([90, null, 101, -1, 0]);
+        let observation = parse_forecast(&data).unwrap();
+        assert_eq!(observation["low"], -9);
+        for key in ["high", "wind", "feelsLike"] {
+            assert_eq!(observation.get(key), Some(&Value::Null));
+        }
+        assert_eq!(observation["precip"], 0);
+        assert_eq!(observation["precipHours"], 4);
+        data["hourly"] = Value::Null;
+        let observation = parse_forecast(&data).unwrap();
+        assert_eq!(observation.get("precip"), Some(&Value::Null));
+        assert_eq!(observation.get("precipHours"), Some(&Value::Null));
+        data["current"]["is_day"] = json!(2);
+        assert!(parse_forecast(&data).is_none());
+        assert_eq!(parse_aqi(&json!({"current":{"us_aqi":32.3}})), Some(32));
+        assert_eq!(parse_aqi(&json!({"current":{"us_aqi":-1}})), None);
+        assert_eq!(parse_aqi(&json!({"current":{"european_aqi":20}})), None);
+    }
+
+    fn preferences() -> Value {
+        json!({"clock":"analog", "unit":"F", "location":{
+            "label":"Test city", "latitude":10.0, "longitude":20.0}})
+    }
+
+    #[test]
+    fn requests_cover_local_tomorrow_and_pair_wind_with_temperature_units() {
+        let client = Client::new();
+        let location = &preferences()["location"];
+        for (unit, temperature, speed) in [("F", "fahrenheit", "mph"), ("C", "celsius", "kmh")] {
+            let request = forecast_request(&client, location, &json!(unit))
+                .build()
+                .unwrap();
+            let fields: std::collections::HashMap<_, _> = request.url().query_pairs().collect();
+            assert_eq!(fields["timezone"], "auto");
+            assert_eq!(fields["forecast_days"], "2");
+            assert_eq!(fields["timeformat"], "unixtime");
+            assert_eq!(fields["temperature_unit"], temperature);
+            assert_eq!(fields["wind_speed_unit"], speed);
+            assert_eq!(fields["hourly"], "precipitation_probability");
+        }
+        let request = air_request(&client, location).build().unwrap();
+        assert_eq!(
+            request.url().host_str(),
+            Some("air-quality-api.open-meteo.com")
+        );
+        let fields: std::collections::HashMap<_, _> = request.url().query_pairs().collect();
+        assert_eq!(fields["current"], "us_aqi");
+        assert_eq!(fields["latitude"], "10.0");
+        assert_eq!(fields["longitude"], "20.0");
+    }
+
+    #[test]
+    fn forecast_and_air_fail_and_expire_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weather.json");
+        let settings = preferences();
+        let mut glance = Glance::new(&path);
+        assert!(matches!(glance.change(&path, &settings), Ok(true)));
+        let now = Instant::now();
+        let mut poll = |seconds, forecast, air| {
+            glance
+                .update(
+                    &settings["location"],
+                    &settings["unit"],
+                    forecast,
+                    air,
+                    now + Duration::from_secs(seconds),
+                )
+                .unwrap();
+            glance.snapshot()
+        };
+        let fresh = || parse_forecast(&weather());
+        let snapshot = poll(0, fresh(), None);
+        assert_eq!(snapshot["status"], "ready");
+        assert_eq!(snapshot["observation"]["high"], 5);
+        assert_eq!(snapshot["observation"].get("aqi"), Some(&Value::Null));
+        assert_eq!(snapshot["observation"]["aqiStale"], false);
+        let snapshot = poll(900, fresh(), Some(32));
+        assert_eq!(snapshot["observation"]["aqi"], 32);
+        let snapshot = poll(1800, fresh(), None);
+        assert_eq!(snapshot["status"], "ready");
+        assert_eq!(snapshot["observation"]["aqi"], 32);
+        assert_eq!(snapshot["observation"]["aqiStale"], true);
+        let snapshot = poll(4500, fresh(), None);
+        assert!(snapshot["observation"]["aqi"].is_null());
+        assert_eq!(snapshot["observation"]["aqiStale"], false);
+        let snapshot = poll(5400, None, Some(41));
+        assert_eq!(snapshot["status"], "stale");
+        assert_eq!(snapshot["observation"]["high"], 5);
+        assert_eq!(snapshot["observation"]["aqi"], 41);
+        assert_eq!(snapshot["observation"]["aqiStale"], false);
+        let snapshot = poll(8100, None, Some(43));
+        assert_eq!(snapshot["status"], "unavailable");
+        assert!(snapshot["observation"].is_null());
+        let snapshot = poll(8220, fresh(), None);
+        assert_eq!(snapshot["observation"]["aqi"], 43);
+        assert_eq!(snapshot["observation"]["aqiStale"], true);
+
+        let mut clock_only = settings;
+        clock_only["clock"] = json!("24-hour");
+        assert!(matches!(glance.change(&path, &clock_only), Ok(false)));
+        assert_eq!(glance.snapshot()["observation"], snapshot["observation"]);
+    }
+
+    #[test]
+    fn changing_units_or_location_clears_stale_readings_and_rejects_late_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weather.json");
+        let mut glance = Glance::new(&path);
+        let mut settings = preferences();
+        assert!(matches!(glance.change(&path, &settings), Ok(true)));
+        for field in ["unit", "location"] {
+            let previous = settings.clone();
+            let location = &previous["location"];
+            let unit = &previous["unit"];
+            let now = Instant::now();
+            glance
+                .update(location, unit, parse_forecast(&weather()), Some(7), now)
+                .unwrap();
+            glance.update(location, unit, None, None, now).unwrap();
+            assert_eq!(glance.snapshot()["observation"]["aqiStale"], true);
+            match field {
+                "unit" => settings["unit"] = json!("C"),
+                _ => settings["location"]["latitude"] = json!(11.0),
+            }
+            assert!(matches!(glance.change(&path, &settings), Ok(true)));
+            assert!(
+                glance
+                    .update(location, unit, parse_forecast(&weather()), Some(7), now)
+                    .is_none()
+            );
+            assert_eq!(glance.snapshot()["status"], "loading");
+            assert!(glance.snapshot()["observation"].is_null());
+            glance
+                .update(
+                    &settings["location"],
+                    &settings["unit"],
+                    parse_forecast(&weather()),
+                    None,
+                    now,
+                )
+                .unwrap();
+            assert!(glance.snapshot()["observation"]["aqi"].is_null());
+        }
     }
 }
