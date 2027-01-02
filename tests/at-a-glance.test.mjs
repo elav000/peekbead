@@ -133,6 +133,55 @@ test('skip broken media, retry all-broken next interval, hold one, and relist fo
   assert.equal(d.visible, true);
 });
 
+for (const source of ['local', 'covers']) {
+  test(`${source} dashboard manifest failure releases both slides and retries at the next interval`, async () => {
+    for (const failure of [422, 502, 'offline']) {
+      const d = fixture(['a', 'b'], source);
+      d.snapshot.artMode.available = true;
+      d.sync();
+      await d.frame.enterGlance();
+      assert.equal(d.id, 'a');
+      d.respond = () => {
+        if (failure === 'offline') throw new TypeError('offline');
+        return error(failure);
+      };
+      await d.tick(180000);
+      assert.equal(d.visible, true);
+      assert.equal(d.id, undefined);
+      assert.deepEqual(d.closed, ['a', 'b']);
+      assert.match(d.frame.issue(), /Service error|offline/);
+      const count = d.requests.length;
+      d.respond = null;
+      d.ids = ['replacement'];
+      await d.tick(179999);
+      assert.equal(d.requests.length, count);
+      await d.tick(1);
+      assert.equal(d.id, 'replacement');
+      assert.equal(d.frame.issue(), '');
+    }
+  });
+}
+
+test('transient manifest failure preserves fullscreen Art Mode and unexpired Jellyfin photos', async () => {
+  const art = fixture(['a', 'b'], 'covers');
+  art.snapshot.artMode.available = true;
+  art.sync();
+  await art.frame.enterManual();
+  art.respond = () => error(502);
+  await art.tick(180000);
+  assert.equal(art.art.at(-1).current.id, 'a');
+  assert.deepEqual(art.closed, []);
+
+  const photos = fixture(['a', 'b'], 'jellyfin');
+  await photos.frame.enterGlance();
+  photos.respond = () => error(502);
+  await photos.tick(180000);
+  assert.equal(photos.id, 'a');
+  await photos.tick(120000);
+  assert.equal(photos.id, undefined);
+  assert.deepEqual(photos.closed, ['a', 'b']);
+});
+
 test('one scoped preload; second hand leaves rotation alone; generation, layout and source clear both frames', async () => {
   const d = fixture(['a', 'b', 'c']);
   await d.frame.enterGlance();
@@ -208,6 +257,22 @@ test('denial during preload or validation clears both photos; never show an unve
       }
     }
   }
+});
+
+test('renewal clears a recovered Jellyfin source error even when the same photo stays on screen', async () => {
+  const d = fixture(['a'], 'jellyfin');
+  await d.frame.enterGlance();
+  d.respond = () => error(502);
+  await d.tick(180000);
+  assert.match(d.frame.issue(), /502/);
+  d.respond = () => error(503);
+  await d.tick(60000);
+  assert.match(d.frame.issue(), /503/);
+  d.respond = null;
+  await d.tick(15000);
+  assert.equal(d.frame.issue(), '');
+  assert.equal(d.id, 'a');
+  assert.deepEqual(d.closed, []);
 });
 
 test('one Jellyfin photo reauthorizes before five minutes independently of hung rotation; denial clears it', async () => {

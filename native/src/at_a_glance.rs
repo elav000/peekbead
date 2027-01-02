@@ -238,6 +238,76 @@ mod tests {
         assert!(jobs.borrow().is_none());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glance_embedded_service_roundtrips_settings_and_displays_a_local_photo() {
+        use crate::{Update, backend};
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("Pictures/PeekBead");
+        std::fs::create_dir_all(&folder).unwrap();
+        image::RgbImage::from_pixel(436, 648, image::Rgb([40, 170, 190]))
+            .save(folder.join("portrait.png"))
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = touchscreen();
+        let (tx, jobs) = watch::channel(None);
+        let mut state = crate::DisplayState::new(&app, tx);
+        let (updates, received) = std::sync::mpsc::channel();
+        let (commands, pending) = tokio::sync::mpsc::channel(2);
+        let (_view, visibility) = watch::channel(crate::current_view(&app));
+        let view = app.global::<GlanceView>();
+        app.show().unwrap();
+        let display = async {
+            let mut saved = false;
+            while !view.get_compact() {
+                let Ok(update) = received.try_recv() else {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                };
+                let mut open = false;
+                match &update {
+                    Update::Snapshot(data, _) if !saved => {
+                        assert_eq!(std::path::Path::new(&data.at_a_glance.folder), folder);
+                        let mut options = data.at_a_glance.options();
+                        options.slideshow = true;
+                        options.second_hand = true;
+                        commands.try_send(command(options)).unwrap();
+                        commands
+                            .try_send(
+                                dashboard::command("art-mode", "glance", "180", "90").unwrap(),
+                            )
+                            .unwrap();
+                        saved = true;
+                    }
+                    Update::Snapshot(data, _) => {
+                        open = !view.get_active()
+                            && data.at_a_glance.slideshow
+                            && data.art_mode.destination() == "glance";
+                    }
+                    Update::CommandFinished(_, Err(message)) => panic!("{message}"),
+                    Update::Offline => panic!("lost service connection"),
+                    _ => {}
+                }
+                state.apply(&app, update, Duration::ZERO);
+                if open {
+                    for label in ["Display menu", "Modules", "At a Glance"] {
+                        press(&app, label);
+                    }
+                }
+            }
+            assert!(view.get_second_hand());
+            let size = view.get_first().size();
+            assert_eq!((size.width, size.height), (218, 324));
+            capture(&app, "glance-service.png");
+        };
+        tokio::select! {
+            result = peekbead::serve(listener, temp.path().to_owned(), false) => panic!("service stopped: {result:?}"),
+            result = backend::run(port, updates, pending, visibility, jobs) => panic!("client stopped: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), display) => result.expect("dashboard photo deadline"),
+        }
+    }
+
     #[test]
     fn glance_manual_module_at_800_by_480() {
         let app = touchscreen();

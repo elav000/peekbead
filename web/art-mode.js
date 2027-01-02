@@ -183,11 +183,11 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
     renderGlance({ visible: true, current: null });
   }
 
-  function failed(run, error, signal) {
+  function failed(run, error, signal, listing = false) {
     if (signal.aborted) return;
     if (run.glance) {
       issue = error.message;
-      if (denied(error.status) || !run.current) clearGlance(run, issue);
+      if (denied(error.status) || !run.current || (listing && run.source !== "jellyfin")) clearGlance(run, issue);
       else run.shownAt = now();
     } else if (denied(error.status) || !run.current) exit();
     else run.shownAt = now();
@@ -224,11 +224,15 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
       if (signal.aborted || slide !== run.current) return;
       if (expiresIn(slide.authorizedAt) <= 0) return clearGlance(run, "Photo access expired.");
       slide.authorizedAt = started;
+      issue = "";
       armExpiry(run);
     } catch (error) {
       if (signal.aborted) return;
       if (denied(error.status)) clearGlance(run, error.message);
-      else slide.retryAt = now() + 15000;
+      else if (slide === run.current) {
+        issue = error.message;
+        slide.retryAt = now() + 15000;
+      }
     } finally {
       if (!signal.aborted) slide.checking = false;
     }
@@ -245,10 +249,12 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
     const { signal } = run.controller;
     run.busy = true;
     run.fadeUntil = null;
+    let listing = !pinnedId;
     try {
       const ids = pinnedId ? [pinnedId] : await (await slideRequest(run, signal)).json();
       signal.throwIfAborted();
       const present = new Set(ids);
+      listing = false;
       for (const id of run.broken) if (!present.has(id)) run.broken.delete(id);
       for (const id of run.seen) if (!present.has(id)) run.seen.delete(id);
       if (run.next && !present.has(run.next.id)) {
@@ -303,7 +309,7 @@ export function createArtMode({ now = () => performance.now(), accessNow = now, 
       }
       if (!pinnedId) await preload(run, ids, signal);
     } catch (error) {
-      return failed(run, error, signal);
+      return failed(run, error, signal, listing);
     } finally {
       if (!signal.aborted) run.busy = false;
     }

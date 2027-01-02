@@ -119,6 +119,8 @@ async fn demo_preserves_the_browser_and_native_contract() {
     for file in [
         "display.css",
         "display.js",
+        "art-mode.js",
+        "at-a-glance.js",
         "jellyfin-screen.js",
         "services-screen.js",
         "ui.js",
@@ -2609,6 +2611,12 @@ async fn photos_preferences_migrate_legacy_idle_and_roundtrip_without_jellyfin()
     assert_eq!(restarted["artMode"]["maxAgeDays"], 123);
     assert_eq!(restarted["atAGlance"]["secondHand"], true);
     assert_eq!(restarted["atAGlance"]["slideshow"], true);
+    assert_eq!(restarted["atAGlance"]["source"], "local");
+    assert_ne!(
+        restarted["atAGlance"]["generation"],
+        enabled["atAGlance"]["generation"]
+    );
+    assert_eq!(photo_get(&base, &enabled, "", false).await.status(), 409);
     assert_eq!(command(&base, "art-mode", old).await.status(), 200);
     assert_eq!(photo_state(&base).await["artMode"]["idleMode"], "art");
     assert_eq!(command(&base, "art-mode", unrelated).await.status(), 200);
