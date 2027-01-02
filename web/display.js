@@ -2,13 +2,25 @@ import { $, element, text, status, renderList, requestCommand } from "./ui.js";
 
 import { createJellyfin } from "./jellyfin-screen.js";
 import { createServices } from "./services-screen.js";
-import { artRenderer, createArtMode } from "./art-mode.js";
+import { artRenderer, createArtMode, idleMode } from "./art-mode.js";
+import { dashboardDisplay, dashboardSettings, weatherCondition } from "./at-a-glance.js";
 import { touchSettings } from "./touch-settings.js";
 import { artPanels } from "./art-picker.js";
 
 const dialog = $("#panel");
 const artOverlay = $("#art-frame");
-const frame = createArtMode({ render: artRenderer(artOverlay, closePanel), visibilityChanged: reportScreen });
+const dashboardOverlay = $("#dashboard");
+const dashboard = dashboardDisplay(dashboardOverlay);
+const frame = createArtMode({ accessNow: Date.now, render: artRenderer(artOverlay, closePanel), visibilityChanged: reportScreen,
+  renderGlance(view) {
+    dashboard.render(view);
+    if (view.visible && !view.current) {
+      dashboard.update(snapshot);
+      dashboard.clock(new Date());
+    }
+  },
+});
+const dashboardPanel = dashboardSettings({ send, backPanel, issue: frame.issue });
 const settings = touchSettings(send);
 const picker = artPanels({ frame, openPanel });
 const header = $(".top");
@@ -26,7 +38,9 @@ const panels = Object.assign({
   settings: { title: "Display settings", section: "#settings-panel" },
   ...picker.panels,
   ...settings.panels,
-  artSettings: { title: "Art Mode", section: "#art-settings-panel", parent: "settings", open: openArtSettings },
+  artSettings: { title: "Idle & Art Mode", section: "#art-settings-panel", parent: "settings", open: openArtSettings },
+  dashboard: { title: "At a Glance", section: "#dashboard-panel", parent: "settings",
+    render: () => dashboardPanel.sync(online ? snapshot : null), close: dashboardPanel.close },
   theme: { title: "Theme", section: "#theme-panel", parent: "settings", render: renderThemes },
   glance: { title: "Clock & weather", section: "#glance-panel", parent: "settings", open: openGlance, close: closeGlance, render: renderWeatherSettings },
 }, ...modulePanels);
@@ -89,11 +103,17 @@ function syncArt() {
   picker.sync(online ? snapshot.artMode : null);
 }
 
-function openArtSettings() {
+function openArtSettings(previous) {
   const prefs = snapshot?.artMode;
-  $("#art-auto").checked = prefs?.automatic ?? false;
-  $("#art-interval").value = prefs?.intervalSeconds ?? 30;
-  $("#art-age").value = prefs?.maxAgeDays ?? 90;
+  // Preserve local edits without overwriting another display's idle choice
+  // when saving an unrelated interval or retention change.
+  function syncField(selector, oldValue, value) {
+    const field = $(selector);
+    if (!previous || field.value === String(oldValue)) field.value = value;
+  }
+  syncField("#idle-mode", idleMode(previous), idleMode(prefs));
+  syncField("#art-interval", previous?.intervalSeconds, prefs?.intervalSeconds ?? 30);
+  syncField("#art-age", previous?.maxAgeDays, prefs?.maxAgeDays ?? 90);
 }
 
 function openGlance() {
@@ -132,16 +152,6 @@ function clockMode() {
 
 function displayTime(date) {
   return clockFormats[clockMode() === "24-hour" ? "24-hour" : "12-hour"].format(date);
-}
-
-function weatherCondition(code, day) {
-  if (code === 0 || code === 1) return [day ? "☀︎" : "☾", code ? "Mostly clear" : "Clear"];
-  if (code === 2 || code === 3) return ["☁︎", code === 2 ? "Partly cloudy" : "Overcast"];
-  if (code === 45 || code === 48) return ["≋", "Fog"];
-  if (code >= 95) return ["ϟ", "Thunderstorms"];
-  if ([71, 73, 75, 77, 85, 86].includes(code)) return ["❄︎", "Snow"];
-  if (code >= 51 && code <= 82) return ["☂︎", "Rain"];
-  return ["", "Current temperature"];
 }
 
 function renderWeather() {
@@ -271,18 +281,23 @@ function renderPanel() {
 }
 
 function renderModulePicker() {
-  renderList($("#module-panel"), [...Object.keys(modules), "art"], (key) => {
-    const { name, summary } = key === "art" ? { name: "Art Mode", summary: "Slideshow or pin an album cover" } : modules[key];
+  const choices = { ...modules,
+    art: { name: "Art Mode", summary: "Slideshow or pin an album cover" },
+    dashboard: { name: "At a Glance", summary: "Clock, weather and optional slideshow" },
+  };
+  renderList($("#module-panel"), Object.keys(choices), (key) => {
+    const { name, summary } = choices[key];
     const button = element("button");
     button.type = "button";
     button.setAttribute("aria-pressed", String(currentModule === key));
     button.append(element("strong", name), element("small", summary));
     button.onclick = () => {
       if (key === "art") return openPanel("art");
-      currentModule = key;
-      localStorage.setItem("display-module", key);
+      currentModule = key === "dashboard" ? "jellyfin" : key;
+      localStorage.setItem("display-module", currentModule);
       closePanel();
       renderScreen();
+      if (key === "dashboard") frame.enterGlance();
     };
     return button;
   }, currentModule);
@@ -346,7 +361,9 @@ function connect() {
       return;
     }
     if (!state || typeof state !== "object" || Array.isArray(state)) return;
+    const previousArt = snapshot?.artMode;
     snapshot = state;
+    if (panel === "artSettings") openArtSettings(previousArt);
     settings.sync(snapshot);
     online = true;
     reconnect = 500;
@@ -355,6 +372,7 @@ function connect() {
     for (const screen of builtInScreens) screen.sync?.(snapshot, online);
     updateClock();
     renderWeather();
+    dashboard.update(snapshot);
     renderScreen();
     renderPanel();
   };
@@ -395,7 +413,7 @@ window.addEventListener("pagehide", () => setPageActive(false));
 window.addEventListener("pageshow", () => setPageActive(!document.hidden));
 
 function artInput(event) {
-  if (!artOverlay.open) {
+  if (!artOverlay.open && !dashboardOverlay.open) {
     frame.activity();
     return;
   }
@@ -409,10 +427,12 @@ function artInput(event) {
 for (const type of ["pointerdown", "pointermove", "click", "keydown", "wheel"]) {
   document.addEventListener(type, artInput, true);
 }
-artOverlay.addEventListener("cancel", event => {
-  event.preventDefault();
-  frame.exit();
-});
+for (const overlay of [artOverlay, dashboardOverlay]) {
+  overlay.addEventListener("cancel", event => {
+    event.preventDefault();
+    frame.exit();
+  });
+}
 
 $("#modules-button").onclick = () => openPanel("modules");
 $("#settings-button").onclick = () => openPanel("settings");
@@ -470,7 +490,7 @@ document.addEventListener("keydown", revealOnInteraction);
 $("#art-settings-form").onsubmit = async event => {
   event.preventDefault();
   if (await send("art-mode", {
-    automatic: $("#art-auto").checked,
+    idleMode: $("#idle-mode").value,
     intervalSeconds: Number($("#art-interval").value),
     maxAgeDays: Number($("#art-age").value),
   })) backPanel();
@@ -494,6 +514,7 @@ $("#glance-form").onsubmit = async (event) => {
 };
 function updateClock() {
   const now = new Date();
+  dashboard.clock(now);
   const date = $("#display-date");
   const month = String(now.getMonth() + 1).padStart(2, "0");
   const day = String(now.getDate()).padStart(2, "0");

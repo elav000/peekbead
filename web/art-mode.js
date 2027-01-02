@@ -1,4 +1,16 @@
 const IDLE_MS = 5 * 60 * 1000;
+const PHOTO_ACCESS_MS = 5 * 60 * 1000;
+export const FADE_MS = 2000;
+const denied = status => [401, 403, 404, 409].includes(status);
+
+export function photosUrl(generation, id) {
+  const path = id ? `/${encodeURIComponent(id)}` : "";
+  return `/api/photos${path}?generation=${encodeURIComponent(generation)}`;
+}
+
+export function idleMode(settings) {
+  return settings?.idleMode ?? (settings?.automatic ? "art" : "off");
+}
 
 export function coversUrl(generation, id, thumbnail = false) {
   const path = id ? `/${encodeURIComponent(id)}${thumbnail ? "/thumbnail" : ""}` : "";
@@ -12,106 +24,218 @@ export async function artRequest(fetch, url, signal, body) {
   });
   if (!response.ok) {
     const result = await response.json().catch(() => null);
-    const error = new Error(result?.error ?? "Could not load album covers. Try again.");
+    const fallback = url.startsWith("/api/photos") ? "Could not load photos." : "Could not load album covers. Try again.";
+    const error = new Error(result?.error ?? fallback);
     error.status = response.status;
     throw error;
   }
   return response;
 }
 
-export function createArtMode({ now = () => performance.now(), random = Math.random, fetch = globalThis.fetch, render, visibilityChanged,
-  decode = blob => createImageBitmap(blob) }) {
+export function createArtMode({ now = () => performance.now(), accessNow = now, random = Math.random, fetch = globalThis.fetch,
+  render, renderGlance, visibilityChanged, decode = blob => createImageBitmap(blob) }) {
   let settings;
+  let dashboard;
   let device;
   let idleSince = null;
   let canStart = false;
   let connected = false;
   let session = null;
+  let issue = "";
+
+  function release(run) {
+    clearTimeout(run.expiry);
+    run.controller.abort();
+    run.current?.image.close();
+    run.next?.image.close();
+    run.current = run.next = null;
+  }
 
   function exit() {
     idleSince = canStart ? now() : null;
     if (!session) return;
-    const { controller, current, next } = session;
+    const run = session;
     session = null;
-    controller.abort();
-    current?.image.close();
-    next?.image.close();
-    if (current) {
+    const visible = Boolean(run.current);
+    release(run);
+    if (run.glance) renderGlance({ visible: false, current: null });
+    else if (visible) {
       render({ mode: null, current: null, next: null });
       visibilityChanged?.();
     }
   }
 
   function activity() {
-    if (session?.mode === "automatic" && !session.current) exit();
+    if (session?.mode === "automatic" && !session.glance && !session.current) exit();
     idleSince = canStart ? now() : null;
   }
 
   function sync(snapshot, eligible, online) {
-    connected = online;
-    const changed = settings?.generation !== snapshot?.artMode?.generation;
-    const selectedChanged = device !== snapshot?.selected;
+    const previous = settings;
+    const oldDashboard = dashboard;
     settings = snapshot?.artMode;
-    const state = online && snapshot?.status === "ready" && !snapshot.updatesPaused && snapshot.selected &&
-      snapshot.devices.find(item => item.id === snapshot.selected)?.state;
-    const automatic = eligible && settings?.available && settings.automatic;
+    dashboard = snapshot?.atAGlance;
+    connected = online;
+    const destination = idleMode(settings);
+    const changed = previous?.generation !== settings?.generation || previous?.available !== settings?.available;
+    const slidesChanged = oldDashboard?.generation !== dashboard?.generation || (dashboard?.source === "covers" && changed);
+    if (slidesChanged) issue = "";
+    const selectedChanged = device !== snapshot?.selected;
+    device = snapshot?.selected;
+    const state = online && snapshot?.status === "ready" && !snapshot.updatesPaused && device &&
+      snapshot.devices.find(item => item.id === device)?.state;
+    const automatic = eligible && (destination === "glance" || (destination === "art" && settings.available));
     canStart = automatic && ["idle", "paused"].includes(state);
     if (!canStart) idleSince = null;
-    else if (idleSince === null || selectedChanged || changed) idleSince = now();
-    device = snapshot?.selected;
-    if (changed || !settings?.available) return exit();
-    if (session?.mode === "automatic" && (!automatic || state === "playing" ||
-        (!session.current && (!canStart || selectedChanged)))) return exit();
-    // A local socket loss is different from Jellyfin being unreachable. Hold
-    // the visible image, but don't read a new manifest until scope is known.
-    if (!online && session) {
-      if (session.current) session.controller.abort();
-      else exit();
+    else if (idleSince === null || selectedChanged || destination !== idleMode(previous) ||
+        (destination === "art" && changed)) idleSince = now();
+    if (!session) return;
+    if (session.mode === "automatic" && (!automatic || destination !== (session.glance ? "glance" : "art") ||
+        state === "playing" || (!session.current && !session.glance && (!canStart || selectedChanged)))) return exit();
+    if (session.glance) {
+      if (session.mode === "automatic" && online && (!canStart || selectedChanged)) return exit();
+      if (slidesChanged) return startGlance(session.mode);
+    } else if (changed || !settings?.available) return exit();
+    // Hold displayed images across a lost local subscription. Never advance
+    // from an unconfirmed scope; the private photo deadline still applies.
+    if (!online) {
+      if (!session.glance && !session.current) return exit();
+      session.controller.abort();
+    } else if (session.controller.signal.aborted) {
+      session.controller = new AbortController();
+      session.busy = false;
+      if (session.current) session.current.checking = false;
+      if (session.glance && !session.current && session.source) return advance(session);
     }
   }
 
-  async function load(run, id) {
-    const { signal } = run.controller;
-    try {
-      const response = await artRequest(fetch, coversUrl(run.generation, id), signal);
-      const blob = await response.blob();
-      signal.throwIfAborted();
-      const image = await decode(blob);
-      if (signal.aborted) image.close();
-      else return { id, image };
-    } catch (error) {
-      if (signal.aborted || (error.status && error.status !== 404) || error instanceof TypeError) throw error;
-      run.broken.add(id);
+  // Don't wait for a denial's response body before releasing private frames.
+  // Settings fetch the full service message separately.
+  async function fetchPhoto(url, options) {
+    const response = await fetch(url, options);
+    if (denied(response.status)) {
+      const error = new Error(`Photo access unavailable (${response.status}).`);
+      error.status = response.status;
+      throw error;
     }
+    return response;
+  }
+
+  function slideRequest(run, signal, id, validate = false) {
+    if (run.source === "covers") return artRequest(fetch, coversUrl(run.generation, id), signal);
+    const url = photosUrl(run.generation, id) + (validate ? "&validate=1" : "");
+    return artRequest(fetchPhoto, url, signal);
+  }
+
+  async function load(run, id, signal) {
+    const authorizedAt = accessNow();
+    let blob;
+    try {
+      const response = await slideRequest(run, signal, id);
+      blob = await response.blob();
+    } catch (error) {
+      if (error.status !== (run.source === "covers" ? 404 : 422)) throw error;
+      return null;
+    }
+    signal.throwIfAborted();
+    let image;
+    try { image = await decode(blob); } catch { return null; }
+    if (signal.aborted) image.close();
+    else return { id, image, authorizedAt };
     return null;
   }
 
-  // Draw without replacement. Keep the seen set across manifest refreshes so
-  // new albums join this cycle and evicted albums cannot finish a preload.
-  async function draw(run, ids) {
+  // Draw without replacement, retaining seen IDs across manifest refreshes.
+  async function draw(run, ids, signal) {
     const usable = ids.filter(id => !run.broken.has(id));
     let bag = usable.filter(id => !run.seen.has(id));
     if (!bag.length) {
       run.seen.clear();
       bag = usable;
     }
-    while (bag.length && !run.controller.signal.aborted) {
+    while (bag.length && !signal.aborted) {
       const choices = bag.length > 1 ? bag.filter(id => id !== run.current?.id) : bag;
       const id = choices[Math.floor(random() * choices.length)];
       if (id === run.current?.id) return null;
-      const cover = await load(run, id);
-      if (cover) return cover;
+      const slide = await load(run, id, signal);
+      if (slide) return slide;
+      signal.throwIfAborted();
+      run.broken.add(id);
       bag.splice(bag.indexOf(id), 1);
     }
     return null;
   }
 
-  async function advance(run, pinnedId) {
+  function clearGlance(run, message) {
+    release(run);
+    issue = message;
     run.controller = new AbortController();
+    run.busy = false;
+    run.fadeUntil = null;
+    run.shownAt = now();
+    run.broken.clear();
+    renderGlance({ visible: true, current: null });
+  }
+
+  function failed(run, error, signal) {
+    if (signal.aborted) return;
+    if (run.glance) {
+      issue = error.message;
+      if (denied(error.status) || !run.current) clearGlance(run, issue);
+      else run.shownAt = now();
+    } else if (denied(error.status) || !run.current) exit();
+    else run.shownAt = now();
+    return error.message;
+  }
+
+  function expiresIn(slide) {
+    return slide.authorizedAt + PHOTO_ACCESS_MS - accessNow();
+  }
+
+  function armExpiry(run) {
+    clearTimeout(run.expiry);
+    run.expiry = setTimeout(() => clearGlance(run, "Photo access expired."), expiresIn(run.current));
+  }
+
+  async function validate(run, slide, signal) {
+    const started = accessNow();
+    const result = await slideRequest(run, signal, slide.id, true);
+    signal.throwIfAborted();
+    if (result.status !== 204 || accessNow() - started >= PHOTO_ACCESS_MS) throw Error("Photo access could not be confirmed.");
+    return started;
+  }
+
+  async function renew(run, slide) {
+    const { signal } = run.controller;
+    slide.checking = true;
+    try {
+      const started = await validate(run, slide, signal);
+      if (signal.aborted || slide !== run.current) return;
+      if (expiresIn(slide) <= 0) return clearGlance(run, "Photo access expired.");
+      slide.authorizedAt = started;
+      armExpiry(run);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (denied(error.status)) clearGlance(run, error.message);
+      else slide.retryAt = now() + 15000;
+    } finally {
+      if (!signal.aborted) slide.checking = false;
+    }
+  }
+
+  async function preload(run, ids, signal) {
+    const slide = await draw(run, ids, signal);
+    if (signal.aborted) return slide?.image.close();
+    run.next = slide;
+    if (slide && !run.glance) render({ mode: run.mode, current: run.current, next: slide });
+  }
+
+  async function advance(run, pinnedId) {
     const { signal } = run.controller;
     run.busy = true;
+    run.fadeUntil = null;
     try {
-      const ids = pinnedId ? [pinnedId] : await (await artRequest(fetch, coversUrl(run.generation), signal)).json();
+      const ids = pinnedId ? [pinnedId] : await (await slideRequest(run, signal)).json();
       signal.throwIfAborted();
       const present = new Set(ids);
       for (const id of run.broken) if (!present.has(id)) run.broken.delete(id);
@@ -120,40 +244,84 @@ export function createArtMode({ now = () => performance.now(), random = Math.ran
         run.next.image.close();
         run.next = null;
       }
-      const cover = run.next ?? await draw(run, ids);
-      signal.throwIfAborted();
+      if (run.source === "jellyfin" && run.current && !present.has(run.current.id)) {
+        return clearGlance(run, "Photo removed from the library.");
+      }
+      if (run.next && run.source === "jellyfin") {
+        run.next.authorizedAt = await validate(run, run.next, signal);
+        signal.throwIfAborted();
+      }
+      const slide = run.next ?? await draw(run, ids, signal);
+      if (signal.aborted) {
+        if (slide && slide !== run.next) slide.image.close();
+        return;
+      }
       run.shownAt = now();
-      if (!cover) {
+      if (!slide) {
         if (present.has(run.current?.id)) return;
+        const message = run.source === "covers" ? "No usable covers yet. Play music on Jellyfin or choose an album to save its cover."
+          : ids.length ? "No usable photos. Check the image files." : "No photos found in this folder or library.";
+        if (run.glance) return clearGlance(run, message);
         exit();
-        return "No usable covers yet. Play music on Jellyfin or choose an album to save its cover.";
+        return message;
       }
       const entering = !run.current;
-      run.current?.image.close();
-      run.current = cover;
+      const old = run.current;
+      old?.image.close();
+      run.current = slide;
       run.next = null;
-      run.seen.add(cover.id);
-      render({ mode: run.mode, current: cover, next: null });
-      if (entering) visibilityChanged?.();
-      if (!pinnedId) {
-        run.next = await draw(run, ids);
-        if (run.next && !signal.aborted) render({ mode: run.mode, current: cover, next: run.next });
+      run.seen.add(slide.id);
+      if (run.glance) {
+        if (run.source === "jellyfin") {
+          if (expiresIn(slide) <= 0) return clearGlance(run, "Photo access expired.");
+          armExpiry(run);
+        }
+        issue = "";
+        // Don't fade a previous image past its own authorization deadline.
+        const cut = old && run.source === "jellyfin" && expiresIn(old) <= FADE_MS;
+        if (cut) renderGlance({ visible: true, current: null });
+        renderGlance({ visible: true, current: slide, source: run.source });
+        if (old && !cut) {
+          run.fadeUntil = now() + FADE_MS;
+          run.ids = ids;
+          return;
+        }
+      } else {
+        render({ mode: run.mode, current: slide, next: null });
+        if (entering) visibilityChanged?.();
       }
+      if (!pinnedId) await preload(run, ids, signal);
     } catch (error) {
-      if (signal.aborted) return;
-      if (error.status === 403 || !run.current) exit();
-      else run.shownAt = now(); // Keep the last slide during a local service outage.
-      return error.message;
+      return failed(run, error, signal);
     } finally {
-      run.busy = false;
+      if (!signal.aborted) run.busy = false;
     }
+  }
+
+  function begin(mode, glance, source) {
+    const generation = source === "covers" ? settings.generation : dashboard?.generation;
+    session = { mode, glance, source, generation, controller: new AbortController(), broken: new Set(), seen: new Set() };
+    return session;
+  }
+
+  function startGlance(mode) {
+    if (session?.glance) release(session);
+    else exit();
+    let source = dashboard?.slideshow ? dashboard.source : null;
+    if (source === "covers" && !settings?.available) {
+      issue = "Connect to Jellyfin to use album covers.";
+      source = null;
+    }
+    const run = begin(mode, true, source);
+    renderGlance({ visible: true, current: null });
+    if (!connected) run.controller.abort();
+    else if (source) return advance(run);
   }
 
   function start(mode, pinnedId, signal) {
     exit();
     if (!connected || !settings?.available) return "Connect to Jellyfin to use Art Mode.";
-    const run = { mode, generation: settings.generation, broken: new Set(), seen: new Set() };
-    session = run;
+    const run = begin(mode, false, "covers");
     signal?.addEventListener("abort", () => {
       if (session === run && !run.current) exit();
     }, { once: true });
@@ -161,16 +329,35 @@ export function createArtMode({ now = () => performance.now(), random = Math.ran
   }
 
   function tick() {
-    if (!connected) return;
-    if (!session) {
-      if (idleSince !== null && now() - idleSince >= IDLE_MS) return start("automatic");
-    } else if (!session.busy && session.mode !== "pinned" && now() - session.shownAt >= settings.intervalSeconds * 1000) {
-      return advance(session);
+    const run = session;
+    if (!run) {
+      if (connected && idleSince !== null && now() - idleSince >= IDLE_MS) {
+        return idleMode(settings) === "glance" ? startGlance("automatic") : start("automatic");
+      }
+      return;
+    }
+    // This check must not wait behind a manifest, preload, validation or reconnect.
+    if (run.source === "jellyfin" && run.current) {
+      const remaining = expiresIn(run.current);
+      if (remaining <= 0) return clearGlance(run, "Photo access expired.");
+      if (connected && remaining <= 60000 && !run.current.checking && !(run.current.retryAt > now())) {
+        return renew(run, run.current);
+      }
+    }
+    if (!connected || !run.source || run.busy || run.mode === "pinned") return;
+    if (now() - run.shownAt >= settings.intervalSeconds * 1000) return advance(run);
+    if (run.fadeUntil && now() >= run.fadeUntil) {
+      run.fadeUntil = null;
+      run.busy = true;
+      const { signal } = run.controller;
+      return preload(run, run.ids, signal).catch(error => failed(run, error, signal))
+        .finally(() => { if (!signal.aborted) run.busy = false; });
     }
   }
 
-  const view = screen => ({ screen, artVisible: Boolean(session?.current) });
-  return { sync, activity, view, enterManual: (id, signal) => start(id ? "pinned" : "manual", id, signal), exit, tick };
+  const view = screen => ({ screen, artVisible: Boolean(session?.current && !session.glance) });
+  return { sync, activity, view, enterManual: (id, signal) => start(id ? "pinned" : "manual", id, signal),
+    enterGlance: () => startGlance("manual"), issue: () => issue, exit, tick };
 }
 
 // Match native/src/cover.rs. Require a dominant tone, not just low saturation.

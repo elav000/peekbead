@@ -508,6 +508,7 @@ fn asset(name: &str) -> Response {
             include_bytes!("../../web/display.css"),
         ),
         "display.js" => (SCRIPT, include_bytes!("../../web/display.js")),
+        "at-a-glance.js" => (SCRIPT, include_bytes!("../../web/at-a-glance.js")),
         "art-mode.js" => (SCRIPT, include_bytes!("../../web/art-mode.js")),
         "touch-settings.js" => (SCRIPT, include_bytes!("../../web/touch-settings.js")),
         "art-picker.js" => (SCRIPT, include_bytes!("../../web/art-picker.js")),

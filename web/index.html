@@ -102,6 +102,33 @@
   <dialog id="art-frame" aria-label="Album artwork. Tap or press Escape to exit.">
     <canvas></canvas><canvas></canvas>
   </dialog>
+  <dialog id="dashboard" aria-label="At a Glance. Tap or press Escape to exit." data-slide="">
+    <div id="dashboard-body">
+      <svg id="dashboard-clock" viewBox="-120 -120 240 240" stroke-linecap="round" stroke="white" stroke-width="7" role="img" aria-label="Local time">
+        <g id="dashboard-marks" stroke="#d6d9db"></g>
+        <path id="dashboard-hour" d="M0 7 V-54" stroke-width="8"/>
+        <path id="dashboard-minute" d="M0 7 V-94"/>
+        <path id="dashboard-second" d="M0 19 V-106" stroke="#ff914e" stroke-width="2"/>
+        <circle r="5" stroke="none" fill="#ff914e"/>
+      </svg>
+      <p id="dashboard-hint">Set your city in Settings → Clock &amp; weather.</p>
+      <section id="dashboard-weather" aria-label="Weather" hidden>
+        <div>
+          <div class="reading"><strong id="dashboard-place"></strong><small id="dashboard-stale" hidden>Stale</small></div>
+          <div class="temperatures">
+            <span id="dashboard-temperature"></span>
+            <div>↑ <span id="dashboard-high"></span><br><span class="low">↓ <span id="dashboard-low"></span></span></div>
+          </div>
+          <div id="dashboard-condition"></div>
+        </div>
+        <div class="reading">Precip<span id="dashboard-precip"></span></div>
+        <div class="reading">Wind<span id="dashboard-wind"></span></div>
+        <div class="reading"><div>AQI<small id="dashboard-air-stale" hidden>Stale</small></div><span id="dashboard-aqi"></span></div>
+        <div class="reading">Feels like<span id="dashboard-feelsLike"></span></div>
+      </section>
+      <div id="dashboard-slide"><canvas></canvas><canvas></canvas></div>
+    </div>
+  </dialog>
   <dialog id="panel" aria-labelledby="panel-title">
     <header class="panel-heading">
       <button class="quiet" id="back-panel" type="button" hidden>Back</button>
@@ -169,7 +196,8 @@
           <li><button type="button" data-panel="theme">Theme</button></li>
           <li><button type="button" data-panel="playbackLayout">Layout</button></li>
           <li><button type="button" data-panel="cover">Album cover</button></li>
-          <li><button type="button" data-panel="artSettings">Art Mode</button></li>
+          <li><button type="button" data-panel="artSettings">Idle &amp; Art Mode</button></li>
+          <li><button type="button" data-panel="dashboard">At a Glance</button></li>
           <li><button type="button" data-panel="titleScroll">Title scrolling</button></li>
           <li><button type="button" data-panel="glance">Clock &amp; weather</button></li>
           <li><button type="button" data-panel="jellyfinSettings">Jellyfin</button></li>
@@ -248,10 +276,36 @@
       </section>
       <section id="art-settings-panel" hidden>
         <form id="art-settings-form">
-          <label class="checkbox"><input id="art-auto" type="checkbox"> Start automatically after 5 minutes idle or paused</label>
-          <label class="field">Seconds per slide<input id="art-interval" type="number" min="5" max="3600" required></label>
+          <label class="field">After 5 minutes idle or paused
+            <select id="idle-mode">
+              <option value="off">Off</option>
+              <option value="art">Art Mode</option>
+              <option value="glance">At a Glance</option>
+            </select>
+          </label>
+          <label class="field">Seconds per slide (both modes)<input id="art-interval" type="number" min="5" max="3600" required></label>
           <label class="field">Days to keep non-library covers<input id="art-age" type="number" min="1" max="365" required></label>
-          <button class="primary" type="submit">Save Art Mode</button>
+          <button class="primary" type="submit">Save settings</button>
+        </form>
+      </section>
+      <section id="dashboard-panel" hidden>
+        <form id="dashboard-form">
+          <div class="glance-fields">
+            <label class="checkbox"><input id="dashboard-slideshow" type="checkbox"> Show slideshow</label>
+            <label class="checkbox"><input id="second-hand" type="checkbox"> Second hand</label>
+            <label class="field">Slideshow source
+              <select id="slide-source">
+                <option value="local">Local photos</option>
+                <option value="covers">Album covers</option>
+                <option value="jellyfin">Jellyfin photos</option>
+              </select>
+            </label>
+            <label id="library-choice" class="field" hidden>Photo library<select id="photo-library"></select></label>
+          </div>
+          <p class="muted" id="photo-folder"></p>
+          <p id="photo-status" role="status"></p>
+          <button class="primary" id="dashboard-save" type="submit">Save At a Glance</button>
+          <small class="muted">Set automatic start and slide duration in Idle &amp; Art Mode.</small>
         </form>
       </section>
       <section id="theme-panel" hidden>
@@ -355,7 +409,7 @@
           </div>
           <div class="glance-save">
             <button class="primary" type="submit">Save clock &amp; weather</button>
-            <small>Weather data by <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a></small>
+            <small>Weather and air quality by <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> · CAMS</small>
           </div>
         </form>
       </section>

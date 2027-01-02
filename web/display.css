@@ -665,7 +665,7 @@ form, #setup-wait { display: grid; gap: 12px; justify-items: start; }
   .brand { font-size: .94rem; }
 }
 
-#art-frame {
+#art-frame, #dashboard {
   position: fixed;
   inset: 0;
   width: 100vw;
@@ -680,8 +680,8 @@ form, #setup-wait { display: grid; gap: 12px; justify-items: start; }
   touch-action: manipulation;
   outline: none;
 }
-#art-frame canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
-#art-frame canvas + canvas { opacity: 0; transition: opacity 2s linear; }
+#art-frame canvas, #dashboard-slide canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#art-frame canvas + canvas, #dashboard-slide canvas + canvas { opacity: 0; transition: opacity 2s linear; }
 .art-status:not(:empty), #art-results:not(:empty), #art-grid:not(:empty) { margin-top: 10px; }
 .art-browse { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 #art-grid, #art-results { max-height: calc(100dvh - 200px); overflow-y: auto; }
@@ -710,3 +710,55 @@ form, #setup-wait { display: grid; gap: 12px; justify-items: start; }
 .schedule-row { grid-template-columns: 29% 1fr 3ch 1fr 1ch 1fr 3ch 1fr; text-align: center; }
 .schedule-row span:first-child { color: var(--muted); text-align: left; }
 .schedule-row button { padding-inline: 0; }
+
+#dashboard-form .glance-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#dashboard-form :is(.field, select) { min-width: 0; }
+#photo-folder, #photo-status { overflow-wrap: anywhere; }
+#photo-status:empty { display: none; }
+#dashboard {
+  background: #090e15;
+  color: white;
+  user-select: none;
+}
+#dashboard-body {
+  position: absolute;
+  inset: 50% auto auto 50%;
+  translate: -50% -50%;
+  width: 800px;
+  height: 480px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 22px;
+  font: 550 17px/1.2 system-ui, sans-serif;
+  letter-spacing: -.35px;
+}
+#dashboard-clock { width: 232px; height: 232px; }
+#dashboard-weather, #dashboard-hint { width: 214px; }
+#dashboard-hint { line-height: 1.5; }
+#dashboard-weather { display: flex; flex-direction: column; justify-content: space-between; height: 232px; }
+#dashboard-weather .reading, #dashboard-weather .temperatures { display: flex; justify-content: space-between; gap: 5px; }
+#dashboard-weather .reading { align-items: baseline; }
+:where(#dashboard-weather) .reading > span, #dashboard-weather .low { color: #b4bec8; font-variant-numeric: tabular-nums; text-align: right; }
+#dashboard-weather small { display: block; color: #ffbf88; font-size: 13px; }
+#dashboard-place { font-size: 19px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+#dashboard-weather .temperatures { align-items: center; text-align: right; line-height: 1.32; font-weight: 600; white-space: nowrap; }
+#dashboard-temperature { font-size: 52px; letter-spacing: -2px; line-height: 1; font-weight: 500; }
+#dashboard-condition { color: #cad3dd; margin-top: 2px; font-weight: 400; }
+#dashboard-aqi[data-category="good"] { color: #90dcb1; }
+#dashboard-aqi[data-category="moderate"] { color: #ffdf78; }
+#dashboard-aqi[data-category="sensitive"] { color: #ffb277; font-size: .89em; }
+#dashboard-aqi[data-category="unhealthy"] { color: #ff8585; }
+#dashboard-aqi[data-category="very"] { color: #d9a2ff; }
+#dashboard-aqi[data-category="hazardous"] { color: #ff90b4; }
+#dashboard-slide { position: relative; width: 218px; height: 324px; }
+#dashboard-slide canvas { object-fit: contain; background: #090e15; }
+#dashboard[data-slide="covers"] #dashboard-body { padding: 0 17px; }
+#dashboard[data-slide="covers"] #dashboard-slide { width: 238px; height: 238px; }
+#dashboard[data-slide=""] #dashboard-slide { display: none; }
+#dashboard[data-slide=""] #dashboard-body { padding: 0 60px 0 32px; font-size: 20px; }
+#dashboard[data-slide=""] #dashboard-clock { width: 326px; height: 326px; }
+#dashboard[data-slide=""] :is(#dashboard-weather, #dashboard-hint) { width: 274px; }
+#dashboard[data-slide=""] #dashboard-weather { height: 284px; }
+#dashboard[data-slide=""] #dashboard-temperature { font-size: 66px; }
+#dashboard[data-slide=""] #dashboard-place { font-size: 23px; }
