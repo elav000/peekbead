@@ -1,5 +1,15 @@
 export const $ = (selector) => document.querySelector(selector);
 
+// Snapshots can also repaint the clock. Tick at the wall-clock boundary so
+// they never race a page-load-relative interval, even after a delayed timer.
+export function startClock(render) {
+  function tick() {
+    setTimeout(tick, 1000 - (Date.now() % 1000));
+    render();
+  }
+  tick();
+}
+
 export async function requestCommand(endpoint, payload) {
   const response = await fetch("/api/" + endpoint, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),

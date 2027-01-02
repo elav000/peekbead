@@ -1,4 +1,4 @@
-import { $, element, text, status, renderList, requestCommand } from "./ui.js";
+import { $, element, text, status, renderList, requestCommand, startClock } from "./ui.js";
 
 import { createJellyfin } from "./jellyfin-screen.js";
 import { createServices } from "./services-screen.js";
@@ -540,8 +540,7 @@ function updateClock() {
   modules[currentModule].clockUpdated?.(clock);
 }
 
-updateClock();
+startClock(updateClock);
 renderScreen();
 connect();
-setInterval(updateClock, 1000);
 setInterval(frame.tick, 250);
